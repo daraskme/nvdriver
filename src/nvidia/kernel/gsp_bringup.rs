@@ -1771,6 +1771,8 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             confidential_compute: false,
         };
         let state = ws.as_mut();
+        // `execute_gsp_boot` frames the boot RPCs with `plan.abi`, the same ABI the firmware
+        // release and WPR metadata were validated for here.
         let plan = gsp_transport::prepare_gsp_boot(loaded.bytes(), &cfg, &mut state.wpr_meta, gsp_abi())
             .map_err(status_errno)?;
         state

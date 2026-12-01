@@ -400,7 +400,9 @@ def check_gsp_rpc_payload_codecs_unicorn() -> dict:
     if rc_u1 != 0 or captured.get(0x2F) != exp_u1:
         diffs.append({"func": "UNLOADING_GUEST_DRIVER_v1", "rc": hex(rc_u1), "orig": captured.get(0x2F, b"").hex(), "rust": exp_u1.hex()})
 
-    # 5. GSP_SET_SYSTEM_INFO (0x48, _nv054780rm): 0x3a8 bytes
+    # 5. GSP_SET_SYSTEM_INFO (0x48, _nv054780rm): 0x3a8 bytes.
+    #    Output offsets are named after the 580.178.04 GspSystemInfo header (compiler-measured
+    #    by tools/oracle_gsp_595.py); the input comments say which output field each feeds.
     sys_obj = emu.allocate(0x300)
     emu.wq(emu.by_name["_nv029075rm"], sys_obj)
     kgsp_obj = emu.allocate(0x60000)
@@ -415,15 +417,16 @@ def check_gsp_rpc_payload_codecs_unicorn() -> dict:
     emu.wq(gpu + 0x1ec8, chip_obj)
     emu.wq(gpu + 0xd40, 0xFB000000)          # gpu_phys_addr
     emu.wq(gpu + 0xd48, 0x10000000000)       # gpu_phys_fb_addr
-    emu.wd(gpu + 0xcec, 0x268410DE)          # pci_vendor_device_id
-    emu.wd(gpu + 0xd7c, 1)                   # is_passthru
-    emu.write(gpu + 0xce2, struct.pack("<H", 1))  # pci_domain
-    emu.wq(tmr_obj + 0x2528, 1000000000)     # gsp_log_timestamp_freq
-    max_va_cb = _make_callback(emu, lambda a: (emu.wd(a[2], 0xFFFF0000), emu.wd(a[3], 0x00007FFF), 0)[2])
-    emu.wq(bif_obj + 0x228, max_va_cb)
+    emu.wd(gpu + 0xcec, 0x268410DE)          # -> +0x58 PCIDeviceID
+    emu.wd(gpu + 0xd7c, 1)                   # -> +0x68 oorArch (not bIsPassthru, which is +0x34a)
+    emu.write(gpu + 0xce2, struct.pack("<H", 1))  # -> +0x348 virtualConfigBits
+    emu.wq(tmr_obj + 0x2528, 1000000000)     # -> +0x350 sysTimerOffsetNs
+    # BIF HAL called with (&pciConfigMirrorBase, &pciConfigMirrorSize): -> +0x50 / +0x54.
+    mirror_cb = _make_callback(emu, lambda a: (emu.wd(a[2], 0xFFFF0000), emu.wd(a[3], 0x00007FFF), 0)[2])
+    emu.wq(bif_obj + 0x228, mirror_cb)
     emu.install("_nv049661rm", lambda _a: 1000)
-    emu.install("_nv049672rm", lambda _a: 999999)
-    emu.install("_nv036616rm", lambda _a: 0x42)
+    emu.install("_nv049672rm", lambda _a: 999999)  # -> +0x398 hostPageSize
+    emu.install("_nv036616rm", lambda _a: 0x42)  # -> +0x344 hypervisorType
     emu.install("_nv049658rm", lambda _a: 0)
     emu.install("os_is_grid_supported", lambda _a: 0)
 
@@ -433,16 +436,16 @@ def check_gsp_rpc_payload_codecs_unicorn() -> dict:
         diffs.append({"func": "GSP_SET_SYSTEM_INFO_len", "rc": hex(rc_si), "len": len(got_si)})
     else:
         checks = [
-            (0x00, 8, 0xFB000000),
-            (0x08, 8, 0x10000000000),
-            (0x50, 4, 0xFFFF0000),
-            (0x54, 4, 0x00007FFF),
-            (0x58, 4, 0x268410DE),
-            (0x68, 1, 1),
-            (0x344, 4, 0x42),
-            (0x348, 2, 1),
-            (0x350, 8, 1000000000),
-            (0x398, 8, 999999),
+            (0x00, 8, 0xFB000000),       # gpuPhysAddr
+            (0x08, 8, 0x10000000000),    # gpuPhysFbAddr
+            (0x50, 4, 0xFFFF0000),       # pciConfigMirrorBase
+            (0x54, 4, 0x00007FFF),       # pciConfigMirrorSize
+            (0x58, 4, 0x268410DE),       # PCIDeviceID
+            (0x68, 1, 1),                # oorArch
+            (0x344, 4, 0x42),            # hypervisorType
+            (0x348, 2, 1),               # virtualConfigBits
+            (0x350, 8, 1000000000),      # sysTimerOffsetNs
+            (0x398, 8, 999999),          # hostPageSize
         ]
         for off, sz, exp in checks:
             fmt = {1: "<B", 2: "<H", 4: "<I", 8: "<Q"}[sz]

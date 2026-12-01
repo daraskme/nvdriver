@@ -30,24 +30,36 @@ and `595.99.02`):
    from the CPU, and the tree has no FSP code. NVIDIA's FSP code for GB202 is
    `src/kernel/gpu/fsp/{kern_fsp.c, arch/blackwell/kern_fsp_gb100.c, kern_fsp_gb202.c}` plus the
    Hopper base `arch/hopper/kern_fsp_gh100.c` (about 3,200 lines).
-3. **The boot path hard-codes the R580 ABI.** `execute_gsp_boot` (`gsp_transport.rs`) always
-   calls `execute_gsp_boot_with_abi(…, GspAbiVersion::R580)`, so `gsp_abi=` does not reach it.
+3. ~~**The boot path hard-codes the R580 ABI.**~~ *Fixed on this branch.* The kernel prepared
+   the boot plan with `gsp_abi()` (R620 by default) but called `execute_gsp_boot`, which always
+   framed with R580. So the default configuration sent 580-framed RPCs to a 620 firmware. Now
+   `GspBootPlan` carries the `abi` it was validated for, `execute_gsp_boot` uses `plan.abi`, and
+   `execute_gsp_boot_with_abi` refuses a mismatching ABI before any BAR0 write. The test is
+   `execute_gsp_boot_follows_plan_abi_and_rejects_mismatch`.
 4. **Boot RPC payloads are placeholders.** `execute_gsp_boot_with_abi` sends
    `GSP_SET_SYSTEM_INFO` as 16 zero bytes and `SET_REGISTRY` as 8 zero bytes. That is what the
    code does; it is not a result observed on GB202 hardware, which never gets that far (item 1).
    The real `GspSystemInfo` is 0x3a8 bytes (580) or 0x3b0 bytes (595).
-5. **`GspSetSystemInfo` (`gsp_rpc.rs`) does not match the 580 header.** This is the encoder
-   nobody calls yet, and it is wrong in more than names:
-   - It writes `max_user_va` as two u32 halves at `+0x50/+0x54`. Those offsets are the separate
-     `NvU32` fields `pciConfigMirrorBase` and `pciConfigMirrorSize`. `maxUserVa` is at `+0x48`,
-     where the encoder writes `os_tick_freq`.
-   - It writes `is_passthru` at `+0x68`, which is `oorArch`. `bIsPassthru` is at `+0x34a`.
-   - Several fields have wrong names: `+0x38` is `pcieAtomicsOpMask` (not
-     `pcie_power_control_value`), `+0x344` is `hypervisorType` (not `chip_flags`), `+0x350` is
-     `sysTimerOffsetNs` (not `gsp_log_timestamp_freq`), and `+0x398` is `hostPageSize` (not
-     `os_wall_clock_ns`).
-   - The existing test only round-trips encode→decode, so an offset that is wrong on both
-     sides passes.
+5. ~~**`GspSetSystemInfo` (`gsp_rpc.rs`) did not match the 580 header.**~~ *Fixed on this
+   branch.* The old encoder wrote `max_user_va` as two u32 halves at `+0x50/+0x54` (really
+   `pciConfigMirrorBase/Size`; `maxUserVa` is at `+0x48`), wrote `is_passthru` at `+0x68`
+   (`oorArch`; `bIsPassthru` is at `+0x34a`), and gave several fields the wrong names (`+0x38`,
+   `+0x344`, `+0x350`, `+0x398`). Its only test was an encode→decode round-trip. The encoder now
+   models every `GspSystemInfo` member, with `BUSINFO`, `GSP_VF_INFO` and `pcieConfigReg` nested
+   as in the header. `acpiMethodData` is copied through raw by `encode_with_acpi`, the same way
+   580 copies `pGpu->acpiMethodData`; `encode` leaves it zero (`bValid = 0`).
+   Test `gsp_set_system_info_matches_580_header_golden` compares the encoder's output byte for
+   byte with eight images built from the C header
+   (`src/nvidia/src/gpu/testdata/gsp_system_info_580.golden`, regenerated and checked with
+   `tools/oracle_gsp_595.py --golden-write/--golden-check`). Seven of the images give every
+   byte of the scalar fields (everything except `acpiMethodData` and padding) a unique value
+   tuple, which the generator checks. A scalar field read or written at any wrong offset
+   therefore fails. The eighth carries `acpiMethodData` with `bValid = 1`.
+   The Unicorn oracle `tools/oracle_gsp_rm.py` emulates the closed 580 binary's
+   `_nv054780rm`. It still checks the same bytes, but its labels now use the header field names
+   (it used to call `+0x68` `is_passthru`). It was not re-run here because it needs the
+   580.178.04 `nv-kernel.o_binary`. The encoder is still not called from the live path
+   (item 4).
 6. **No 595 ABI.** In the standard stock-driver setup on this host, the kernel module and
    `libcuda.so` come from the same release (595.99.02). CUDA Forward Compatibility packages
    exist for some SKUs, but this host does not use them. nvdriver only speaks GSP ABI 580 and
@@ -103,15 +115,16 @@ can still be reverted. Runs are serialised with `flock`, and the boot unit is pe
 (`rtx-pro-6000-tune-<UUID>.service`). `revert` restores only what was changed, to the value
 each setting had right before the script first changed it. When this study ran, the board was capped at **300 W of its
 600 W TGP**, `SW Power Cap` was the active clock-event reason, and SM clocks sat at
-1.5–1.8 GHz against a 3.09 GHz maximum.
+1.5–1.8 GHz against a 3.09 GHz maximum. The 300 W cap came from the miner running on the card
+(`bzminer ... --oc-power-limit 300`), which sets it at startup. Starting the miner again
+re-applies 300 W over any limit set with `tune-stock.sh`.
 
 ## Roadmap for an actual GB202 bring-up (offline first)
 
-1. Fix `GspSetSystemInfo` field positions, widths and types against the 580 header. Check the
-   offsets with `tools/oracle_gsp_595.py --json`, which reports sizes and offsets only. For the
-   bytes, fill a C `GspSystemInfo` with distinct values, dump it, and compare it with the Rust
-   encoder's output given the same values. Do not rely on a decode round-trip.
-2. Pass the selected ABI through `execute_gsp_boot` instead of hard-coding R580.
+1. ~~Fix `GspSetSystemInfo` against the 580 header, with a byte-exact test against C-built
+   images.~~ Done (status item 5).
+2. ~~Pass the selected ABI through `execute_gsp_boot` instead of hard-coding R580.~~ Done
+   (status item 3).
 3. Add `GspAbiVersion::R595` and `GspFwRelease::V595_99_02`: legacy framing, the 595 event table,
    the 0x40 `MESSAGE_QUEUE_INIT_ARGUMENTS` and 0x88 `GSP_ARGUMENTS_CACHED` boot arguments,
    the 0x3b0 `GspSystemInfo`, the 0x638 `GspStaticConfigInfo` offsets, and

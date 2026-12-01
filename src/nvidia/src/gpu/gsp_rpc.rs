@@ -856,6 +856,16 @@ fn copy_slice(dst: &mut [u8], src: &[u8]) {
     }
 }
 
+fn rd_u16(bytes: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([bytes[off], bytes[off + 1]])
+}
+
+fn wr_u16(out: &mut [u8], off: usize, v: u16) {
+    let b = v.to_le_bytes();
+    out[off] = b[0];
+    out[off + 1] = b[1];
+}
+
 fn rd_u32(bytes: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
 }
@@ -899,6 +909,10 @@ pub const MAP_MEMORY_DMA_PAYLOAD_BYTES: usize = 0x38;
 pub const UNLOADING_GUEST_DRIVER_V1_BYTES: usize = 0x08;
 /// Fixed payload byte size of `GSP_SET_SYSTEM_INFO` (`func::GSP_SET_SYSTEM_INFO = 0x48`, `_nv054780rm`).
 pub const GSP_SET_SYSTEM_INFO_BYTES: usize = 0x3a8;
+/// Offset of `GspSystemInfo.acpiMethodData` (580.178.04, compiler-measured).
+pub const GSP_SYSTEM_INFO_ACPI_OFFSET: usize = 0xa0;
+/// `sizeof(ACPI_METHOD_DATA)` (580.178.04, compiler-measured); it ends exactly at `+0x344`.
+pub const GSP_SYSTEM_INFO_ACPI_BYTES: usize = 0x2a4;
 /// Minimum payload byte size of `GSP_POST_NOCAT_RECORD` (`event::GSP_POST_NOCAT_RECORD = 0x1020`, `_nv013982rm`).
 pub const GSP_POST_NOCAT_RECORD_MIN_BYTES: usize = 0xb4;
 
@@ -1107,62 +1121,235 @@ impl UnloadingGuestDriverPayload {
     }
 }
 
-/// Compact representation of `GSP_SET_SYSTEM_INFO` (`func::GSP_SET_SYSTEM_INFO = 0x48`,
-/// `_nv054780rm` `[A]`, wire size `0x3a8` bytes).
+/// `BUSINFO` (`g_chipset_nvoc.h`): 10 bytes, `u16` aligned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct GspBusInfo {
+    pub device_id: u16,    // +0x0
+    pub vendor_id: u16,    // +0x2
+    pub subdevice_id: u16, // +0x4
+    pub subvendor_id: u16, // +0x6
+    pub revision_id: u8,   // +0x8
+}
+
+impl GspBusInfo {
+    fn encode_at(&self, out: &mut [u8], off: usize) {
+        wr_u16(out, off, self.device_id);
+        wr_u16(out, off + 0x2, self.vendor_id);
+        wr_u16(out, off + 0x4, self.subdevice_id);
+        wr_u16(out, off + 0x6, self.subvendor_id);
+        out[off + 0x8] = self.revision_id;
+    }
+
+    fn decode_at(bytes: &[u8], off: usize) -> Self {
+        Self {
+            device_id: rd_u16(bytes, off),
+            vendor_id: rd_u16(bytes, off + 0x2),
+            subdevice_id: rd_u16(bytes, off + 0x4),
+            subvendor_id: rd_u16(bytes, off + 0x6),
+            revision_id: bytes[off + 0x8],
+        }
+    }
+}
+
+/// `GSP_VF_INFO` (`gsp_static_config.h`): 0x28 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct GspVfInfo {
+    pub total_vfs: u32,             // +0x00
+    pub first_vf_offset: u32,       // +0x04
+    pub first_vf_bar0_address: u64, // +0x08
+    pub first_vf_bar1_address: u64, // +0x10
+    pub first_vf_bar2_address: u64, // +0x18
+    pub b64bit_bar0: bool,          // +0x20
+    pub b64bit_bar1: bool,          // +0x21
+    pub b64bit_bar2: bool,          // +0x22
+}
+
+impl GspVfInfo {
+    fn encode_at(&self, out: &mut [u8], off: usize) {
+        wr_u32(out, off, self.total_vfs);
+        wr_u32(out, off + 0x04, self.first_vf_offset);
+        wr_u64(out, off + 0x08, self.first_vf_bar0_address);
+        wr_u64(out, off + 0x10, self.first_vf_bar1_address);
+        wr_u64(out, off + 0x18, self.first_vf_bar2_address);
+        out[off + 0x20] = u8::from(self.b64bit_bar0);
+        out[off + 0x21] = u8::from(self.b64bit_bar1);
+        out[off + 0x22] = u8::from(self.b64bit_bar2);
+    }
+
+    fn decode_at(bytes: &[u8], off: usize) -> Self {
+        Self {
+            total_vfs: rd_u32(bytes, off),
+            first_vf_offset: rd_u32(bytes, off + 0x04),
+            first_vf_bar0_address: rd_u64(bytes, off + 0x08),
+            first_vf_bar1_address: rd_u64(bytes, off + 0x10),
+            first_vf_bar2_address: rd_u64(bytes, off + 0x18),
+            b64bit_bar0: bytes[off + 0x20] != 0,
+            b64bit_bar1: bytes[off + 0x21] != 0,
+            b64bit_bar2: bytes[off + 0x22] != 0,
+        }
+    }
+}
+
+/// `GSP_SET_SYSTEM_INFO` payload (`func::GSP_SET_SYSTEM_INFO = 0x48`): the 580.178.04
+/// `GspSystemInfo` (`src/nvidia/inc/kernel/gpu/gsp/gsp_static_config.h`, 0x3a8 bytes),
+/// filled by NVIDIA's `rpcGspSetSystemInfo_v17_00` (`src/kernel/vgpu/rpc.c`).
+///
+/// Offsets are compiler-measured from the open 580.178.04 header [S]
+/// (`tools/oracle_gsp_595.py`), and the encoder is checked byte-for-byte against C-built images
+/// in `testdata/gsp_system_info_580.golden`.
+///
+/// `acpiMethodData` (`ACPI_METHOD_DATA`, `+0xa0..+0x344`) is not modelled field by field: 580
+/// copies `pGpu->acpiMethodData` into it whole. [`Self::encode_with_acpi`] passes that cache
+/// through as raw bytes, and [`Self::encode`] sends zero. A zero `bValid` tells GSP-RM there is
+/// no ACPI method data (`gpu.c` checks `bValid` before it uses any of it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct GspSetSystemInfo {
-    pub gpu_phys_addr: u64,              // +0x00 (RPC +0x20)
-    pub gpu_phys_fb_addr: u64,           // +0x08 (RPC +0x28)
-    pub gpu_phys_inst_addr: u64,         // +0x10 (RPC +0x30)
-    pub gpu_phys_io_addr: u64,           // +0x18 (RPC +0x38)
-    pub nv_domain_bus_device_func: u64,  // +0x20 (RPC +0x40)
-    pub sim_access_buf_phys_addr: u64,   // +0x28 (RPC +0x48)
-    pub notify_op_shared_surf_addr: u64, // +0x30 (RPC +0x50)
-    pub pcie_power_control_value: u64,   // +0x38 (RPC +0x58)
-    pub pcie_config_bdf: u64,            // +0x40 (RPC +0x60)
-    pub os_tick_freq: u64,               // +0x48 (RPC +0x68)
-    pub max_user_va: u64,                // +0x50..+0x58 (RPC +0x70..+0x78)
-    pub pci_vendor_device_id: u32,       // +0x58 (RPC +0x78)
-    pub pci_sub_id: u32,                 // +0x5c (RPC +0x7c)
-    pub pci_rev_id: u32,                 // +0x60 (RPC +0x80)
-    pub pcie_power_control_present: u32, // +0x64 (RPC +0x84)
-    pub is_passthru: bool,               // +0x68 (RPC +0x88)
-    pub chip_flags: u32,                 // +0x344 (RPC +0x364)
-    pub pci_domain: u16,                 // +0x348 (RPC +0x368)
-    pub gsp_log_timestamp_freq: u64,     // +0x350 (RPC +0x370)
-    pub os_wall_clock_ns: u64,           // +0x398 (RPC +0x3b8)
+    pub gpu_phys_addr: u64,                      // +0x000 gpuPhysAddr (BAR0)
+    pub gpu_phys_fb_addr: u64,                   // +0x008 gpuPhysFbAddr (BAR1)
+    pub gpu_phys_inst_addr: u64,                 // +0x010 gpuPhysInstAddr (BAR2/3)
+    pub gpu_phys_io_addr: u64,                   // +0x018 gpuPhysIoAddr
+    pub nv_domain_bus_device_func: u64,          // +0x020 nvDomainBusDeviceFunc
+    pub sim_access_buf_phys_addr: u64,           // +0x028 simAccessBufPhysAddr
+    pub notify_op_shared_surface_phys_addr: u64, // +0x030 notifyOpSharedSurfacePhysAddr
+    pub pcie_atomics_op_mask: u64,               // +0x038 pcieAtomicsOpMask
+    pub console_mem_size: u64,                   // +0x040 consoleMemSize
+    pub max_user_va: u64,                        // +0x048 maxUserVa
+    pub pci_config_mirror_base: u32,             // +0x050 pciConfigMirrorBase
+    pub pci_config_mirror_size: u32,             // +0x054 pciConfigMirrorSize
+    /// `(device_id << 16) | vendor_id`, as cached in `pGpu->idInfo.PCIDeviceID`.
+    pub pci_device_id: u32, // +0x058 PCIDeviceID
+    pub pci_sub_device_id: u32,                  // +0x05c PCISubDeviceID
+    pub pci_revision_id: u32,                    // +0x060 PCIRevisionID
+    pub pcie_atomics_cpl_device_cap_mask: u32,   // +0x064 pcieAtomicsCplDeviceCapMask
+    pub oor_arch: u8,                            // +0x068 oorArch
+    pub cl_pdb_properties: u64,                  // +0x070 clPdbProperties
+    pub chipset: u32,                            // +0x078 Chipset
+    pub gpu_behind_bridge: bool,                 // +0x07c bGpuBehindBridge
+    pub flr_supported: bool,                     // +0x07d bFlrSupported
+    pub b64b_bar0_supported: bool,               // +0x07e b64bBar0Supported
+    pub mnoc_available: bool,                    // +0x07f bMnocAvailable
+    pub chipset_l1ss_enable: u32,                // +0x080 chipsetL1ssEnable
+    pub upstream_l0s_unsupported: bool,          // +0x084 bUpstreamL0sUnsupported
+    pub upstream_l1_unsupported: bool,           // +0x085 bUpstreamL1Unsupported
+    pub upstream_l1_por_supported: bool,         // +0x086 bUpstreamL1PorSupported
+    pub upstream_l1_por_mobile_only: bool,       // +0x087 bUpstreamL1PorMobileOnly
+    pub system_has_mux: bool,                    // +0x088 bSystemHasMux
+    pub upstream_address_valid: u8,              // +0x089 upstreamAddressValid
+    pub fhb_bus_info: GspBusInfo,                // +0x08a FHBBusInfo
+    pub chipset_id_info: GspBusInfo,             // +0x094 chipsetIDInfo
+    // +0x0a0..+0x344 acpiMethodData: raw bytes via encode_with_acpi, zero via encode (see above).
+    pub hypervisor_type: u32,                      // +0x344 hypervisorType
+    pub virtual_config_bits: u16,                  // +0x348 virtualConfigBits
+    pub is_passthru: bool,                         // +0x34a bIsPassthru
+    pub sys_timer_offset_ns: u64,                  // +0x350 sysTimerOffsetNs
+    pub gsp_vf_info: GspVfInfo,                    // +0x358 gspVFInfo
+    pub is_primary: bool,                          // +0x380 bIsPrimary
+    pub is_unix_hdmi_frl_compliance_enabled: bool, // +0x381 bIsUnixHdmiFrlComplianceEnabled
+    pub is_grid_build: bool,                       // +0x382 isGridBuild
+    pub pcie_link_cap: u32,                        // +0x384 pcieConfigReg.linkCap
+    pub grid_build_csp: u32,                       // +0x388 gridBuildCsp
+    pub preserve_video_memory_allocations: bool,   // +0x38c bPreserveVideoMemoryAllocations
+    pub tdr_event_supported: bool,                 // +0x38d bTdrEventSupported
+    pub feature_stretch_vblank_capable: bool,      // +0x38e bFeatureStretchVblankCapable
+    pub enable_dynamic_granularity_page_arrays: bool, // +0x38f bEnableDynamicGranularityPageArrays
+    pub clock_boost_supported: bool,               // +0x390 bClockBoostSupported
+    pub host_page_size: u64,                       // +0x398 hostPageSize
+    pub is_cmc_based_hws: bool,                    // +0x3a0 bIsCmcBasedHws
+    pub gsp_nocat_enabled: bool,                   // +0x3a1 bGspNocatEnabled
+    pub s0ix_support: bool,                        // +0x3a2 bS0ixSupport
+    pub window_channel_always_mapped: bool,        // +0x3a3 bWindowChannelAlwaysMapped
 }
 
 impl GspSetSystemInfo {
+    /// Encodes with `acpiMethodData` all zero (`bValid = 0`).
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
+        self.encode_with_acpi(None, out)
+    }
+
+    /// Encodes with `acpi_method_data` (exactly [`GSP_SYSTEM_INFO_ACPI_BYTES`] bytes of a 580
+    /// `ACPI_METHOD_DATA`) copied verbatim to `+0xa0`, or zero when `None`.
+    pub fn encode_with_acpi(
+        &self,
+        acpi_method_data: Option<&[u8]>,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
         if out.len() < GSP_SET_SYSTEM_INFO_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        zero_slice(&mut out[..GSP_SET_SYSTEM_INFO_BYTES]);
-        wr_u64(out, 0x00, self.gpu_phys_addr);
-        wr_u64(out, 0x08, self.gpu_phys_fb_addr);
-        wr_u64(out, 0x10, self.gpu_phys_inst_addr);
-        wr_u64(out, 0x18, self.gpu_phys_io_addr);
-        wr_u64(out, 0x20, self.nv_domain_bus_device_func);
-        wr_u64(out, 0x28, self.sim_access_buf_phys_addr);
-        wr_u64(out, 0x30, self.notify_op_shared_surf_addr);
-        wr_u64(out, 0x38, self.pcie_power_control_value);
-        wr_u64(out, 0x40, self.pcie_config_bdf);
-        wr_u64(out, 0x48, self.os_tick_freq);
-        wr_u32(out, 0x50, self.max_user_va as u32);
-        wr_u32(out, 0x54, (self.max_user_va >> 32) as u32);
-        wr_u32(out, 0x58, self.pci_vendor_device_id);
-        wr_u32(out, 0x5c, self.pci_sub_id);
-        wr_u32(out, 0x60, self.pci_rev_id);
-        wr_u32(out, 0x64, self.pcie_power_control_present);
-        out[0x68] = u8::from(self.is_passthru);
-        wr_u32(out, 0x344, self.chip_flags);
-        let dom = self.pci_domain.to_le_bytes();
-        out[0x348] = dom[0];
-        out[0x349] = dom[1];
-        wr_u64(out, 0x350, self.gsp_log_timestamp_freq);
-        wr_u64(out, 0x398, self.os_wall_clock_ns);
+        if acpi_method_data.is_some_and(|a| a.len() != GSP_SYSTEM_INFO_ACPI_BYTES) {
+            return Err(Error::BadLength);
+        }
+        let out = &mut out[..GSP_SET_SYSTEM_INFO_BYTES];
+        zero_slice(out);
+        if let Some(acpi) = acpi_method_data {
+            copy_slice(
+                &mut out[GSP_SYSTEM_INFO_ACPI_OFFSET
+                    ..GSP_SYSTEM_INFO_ACPI_OFFSET + GSP_SYSTEM_INFO_ACPI_BYTES],
+                acpi,
+            );
+        }
+        wr_u64(out, 0x000, self.gpu_phys_addr);
+        wr_u64(out, 0x008, self.gpu_phys_fb_addr);
+        wr_u64(out, 0x010, self.gpu_phys_inst_addr);
+        wr_u64(out, 0x018, self.gpu_phys_io_addr);
+        wr_u64(out, 0x020, self.nv_domain_bus_device_func);
+        wr_u64(out, 0x028, self.sim_access_buf_phys_addr);
+        wr_u64(out, 0x030, self.notify_op_shared_surface_phys_addr);
+        wr_u64(out, 0x038, self.pcie_atomics_op_mask);
+        wr_u64(out, 0x040, self.console_mem_size);
+        wr_u64(out, 0x048, self.max_user_va);
+        wr_u32(out, 0x050, self.pci_config_mirror_base);
+        wr_u32(out, 0x054, self.pci_config_mirror_size);
+        wr_u32(out, 0x058, self.pci_device_id);
+        wr_u32(out, 0x05c, self.pci_sub_device_id);
+        wr_u32(out, 0x060, self.pci_revision_id);
+        wr_u32(out, 0x064, self.pcie_atomics_cpl_device_cap_mask);
+        out[0x068] = self.oor_arch;
+        wr_u64(out, 0x070, self.cl_pdb_properties);
+        wr_u32(out, 0x078, self.chipset);
+        out[0x07c] = u8::from(self.gpu_behind_bridge);
+        out[0x07d] = u8::from(self.flr_supported);
+        out[0x07e] = u8::from(self.b64b_bar0_supported);
+        out[0x07f] = u8::from(self.mnoc_available);
+        wr_u32(out, 0x080, self.chipset_l1ss_enable);
+        out[0x084] = u8::from(self.upstream_l0s_unsupported);
+        out[0x085] = u8::from(self.upstream_l1_unsupported);
+        out[0x086] = u8::from(self.upstream_l1_por_supported);
+        out[0x087] = u8::from(self.upstream_l1_por_mobile_only);
+        out[0x088] = u8::from(self.system_has_mux);
+        out[0x089] = self.upstream_address_valid;
+        self.fhb_bus_info.encode_at(out, 0x08a);
+        self.chipset_id_info.encode_at(out, 0x094);
+        wr_u32(out, 0x344, self.hypervisor_type);
+        wr_u16(out, 0x348, self.virtual_config_bits);
+        out[0x34a] = u8::from(self.is_passthru);
+        wr_u64(out, 0x350, self.sys_timer_offset_ns);
+        self.gsp_vf_info.encode_at(out, 0x358);
+        out[0x380] = u8::from(self.is_primary);
+        out[0x381] = u8::from(self.is_unix_hdmi_frl_compliance_enabled);
+        out[0x382] = u8::from(self.is_grid_build);
+        wr_u32(out, 0x384, self.pcie_link_cap);
+        wr_u32(out, 0x388, self.grid_build_csp);
+        out[0x38c] = u8::from(self.preserve_video_memory_allocations);
+        out[0x38d] = u8::from(self.tdr_event_supported);
+        out[0x38e] = u8::from(self.feature_stretch_vblank_capable);
+        out[0x38f] = u8::from(self.enable_dynamic_granularity_page_arrays);
+        out[0x390] = u8::from(self.clock_boost_supported);
+        wr_u64(out, 0x398, self.host_page_size);
+        out[0x3a0] = u8::from(self.is_cmc_based_hws);
+        out[0x3a1] = u8::from(self.gsp_nocat_enabled);
+        out[0x3a2] = u8::from(self.s0ix_support);
+        out[0x3a3] = u8::from(self.window_channel_always_mapped);
         Ok(GSP_SET_SYSTEM_INFO_BYTES)
+    }
+
+    /// The raw `acpiMethodData` bytes of an encoded payload.
+    pub fn acpi_method_data(bytes: &[u8]) -> Result<&[u8], Error> {
+        if bytes.len() < GSP_SET_SYSTEM_INFO_BYTES {
+            return Err(Error::BufferTooSmall);
+        }
+        Ok(&bytes
+            [GSP_SYSTEM_INFO_ACPI_OFFSET..GSP_SYSTEM_INFO_ACPI_OFFSET + GSP_SYSTEM_INFO_ACPI_BYTES])
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
@@ -1170,26 +1357,58 @@ impl GspSetSystemInfo {
             return Err(Error::BufferTooSmall);
         }
         Ok(Self {
-            gpu_phys_addr: rd_u64(bytes, 0x00),
-            gpu_phys_fb_addr: rd_u64(bytes, 0x08),
-            gpu_phys_inst_addr: rd_u64(bytes, 0x10),
-            gpu_phys_io_addr: rd_u64(bytes, 0x18),
-            nv_domain_bus_device_func: rd_u64(bytes, 0x20),
-            sim_access_buf_phys_addr: rd_u64(bytes, 0x28),
-            notify_op_shared_surf_addr: rd_u64(bytes, 0x30),
-            pcie_power_control_value: rd_u64(bytes, 0x38),
-            pcie_config_bdf: rd_u64(bytes, 0x40),
-            os_tick_freq: rd_u64(bytes, 0x48),
-            max_user_va: u64::from(rd_u32(bytes, 0x50)) | (u64::from(rd_u32(bytes, 0x54)) << 32),
-            pci_vendor_device_id: rd_u32(bytes, 0x58),
-            pci_sub_id: rd_u32(bytes, 0x5c),
-            pci_rev_id: rd_u32(bytes, 0x60),
-            pcie_power_control_present: rd_u32(bytes, 0x64),
-            is_passthru: bytes[0x68] != 0,
-            chip_flags: rd_u32(bytes, 0x344),
-            pci_domain: u16::from_le_bytes([bytes[0x348], bytes[0x349]]),
-            gsp_log_timestamp_freq: rd_u64(bytes, 0x350),
-            os_wall_clock_ns: rd_u64(bytes, 0x398),
+            gpu_phys_addr: rd_u64(bytes, 0x000),
+            gpu_phys_fb_addr: rd_u64(bytes, 0x008),
+            gpu_phys_inst_addr: rd_u64(bytes, 0x010),
+            gpu_phys_io_addr: rd_u64(bytes, 0x018),
+            nv_domain_bus_device_func: rd_u64(bytes, 0x020),
+            sim_access_buf_phys_addr: rd_u64(bytes, 0x028),
+            notify_op_shared_surface_phys_addr: rd_u64(bytes, 0x030),
+            pcie_atomics_op_mask: rd_u64(bytes, 0x038),
+            console_mem_size: rd_u64(bytes, 0x040),
+            max_user_va: rd_u64(bytes, 0x048),
+            pci_config_mirror_base: rd_u32(bytes, 0x050),
+            pci_config_mirror_size: rd_u32(bytes, 0x054),
+            pci_device_id: rd_u32(bytes, 0x058),
+            pci_sub_device_id: rd_u32(bytes, 0x05c),
+            pci_revision_id: rd_u32(bytes, 0x060),
+            pcie_atomics_cpl_device_cap_mask: rd_u32(bytes, 0x064),
+            oor_arch: bytes[0x068],
+            cl_pdb_properties: rd_u64(bytes, 0x070),
+            chipset: rd_u32(bytes, 0x078),
+            gpu_behind_bridge: bytes[0x07c] != 0,
+            flr_supported: bytes[0x07d] != 0,
+            b64b_bar0_supported: bytes[0x07e] != 0,
+            mnoc_available: bytes[0x07f] != 0,
+            chipset_l1ss_enable: rd_u32(bytes, 0x080),
+            upstream_l0s_unsupported: bytes[0x084] != 0,
+            upstream_l1_unsupported: bytes[0x085] != 0,
+            upstream_l1_por_supported: bytes[0x086] != 0,
+            upstream_l1_por_mobile_only: bytes[0x087] != 0,
+            system_has_mux: bytes[0x088] != 0,
+            upstream_address_valid: bytes[0x089],
+            fhb_bus_info: GspBusInfo::decode_at(bytes, 0x08a),
+            chipset_id_info: GspBusInfo::decode_at(bytes, 0x094),
+            hypervisor_type: rd_u32(bytes, 0x344),
+            virtual_config_bits: rd_u16(bytes, 0x348),
+            is_passthru: bytes[0x34a] != 0,
+            sys_timer_offset_ns: rd_u64(bytes, 0x350),
+            gsp_vf_info: GspVfInfo::decode_at(bytes, 0x358),
+            is_primary: bytes[0x380] != 0,
+            is_unix_hdmi_frl_compliance_enabled: bytes[0x381] != 0,
+            is_grid_build: bytes[0x382] != 0,
+            pcie_link_cap: rd_u32(bytes, 0x384),
+            grid_build_csp: rd_u32(bytes, 0x388),
+            preserve_video_memory_allocations: bytes[0x38c] != 0,
+            tdr_event_supported: bytes[0x38d] != 0,
+            feature_stretch_vblank_capable: bytes[0x38e] != 0,
+            enable_dynamic_granularity_page_arrays: bytes[0x38f] != 0,
+            clock_boost_supported: bytes[0x390] != 0,
+            host_page_size: rd_u64(bytes, 0x398),
+            is_cmc_based_hws: bytes[0x3a0] != 0,
+            gsp_nocat_enabled: bytes[0x3a1] != 0,
+            s0ix_support: bytes[0x3a2] != 0,
+            window_channel_always_mapped: bytes[0x3a3] != 0,
         })
     }
 }
@@ -1755,14 +1974,14 @@ mod tests {
             unload
         );
 
-        // 5. GSP_SET_SYSTEM_INFO (0x48, 0x3a8 bytes, _nv054780rm)
+        // 5. GSP_SET_SYSTEM_INFO (0x48, 0x3a8 bytes; byte-exact check in
+        //    gsp_set_system_info_matches_580_header_golden)
         let si = GspSetSystemInfo {
             gpu_phys_addr: 0xfb00_0000,
             gpu_phys_fb_addr: 0x100_0000_0000,
-            pci_vendor_device_id: 0x2684_10de,
-            pci_domain: 0x0001,
+            pci_device_id: 0x2684_10de,
             max_user_va: 0x0000_7fff_ffff_0000,
-            gsp_log_timestamp_freq: 1_000_000_000,
+            host_page_size: 0x1000,
             is_passthru: true,
             ..GspSetSystemInfo::default()
         };
@@ -1957,5 +2176,157 @@ mod tests {
         assert!(buf[..ecc_len]
             .windows(b"RMEnableEcc".len())
             .any(|w| w == b"RMEnableEcc"));
+    }
+
+    /// Golden images built from the 580.178.04 C header by `tools/oracle_gsp_595.py
+    /// --golden-write` (see `GOLDEN_*` there). Leaf `j` (declaration order, BUSINFO /
+    /// GSP_VF_INFO / GSP_PCIE_CONFIG_REG flattened, ACPI_METHOD_DATA raw) gets, in pattern `p`:
+    /// `NvBool` -> `(j >> p) & 1`; other bytes `k` -> `2+j` (p=0), `2+k` (p=1), else
+    /// `2 + ((j*13 + k*5 + p*29) % 250)`. That gives every non-padding byte a unique tuple across
+    /// the 7 images, so a field read or written at any wrong offset fails. Image 7 repeats
+    /// pattern 0 with `acpiMethodData` filled (`bValid = 1`).
+    #[test]
+    fn gsp_set_system_info_matches_580_header_golden() {
+        const PATTERNS: usize = 7;
+        static GOLDEN: &[u8] = include_bytes!("testdata/gsp_system_info_580.golden");
+        assert_eq!(GOLDEN.len(), (PATTERNS + 1) * GSP_SET_SYSTEM_INFO_BYTES);
+
+        fn pat<const N: usize>(j: usize, p: usize) -> [u8; N] {
+            let mut b = [0u8; N];
+            for (k, v) in b.iter_mut().enumerate() {
+                *v = match p {
+                    0 => 2 + j,
+                    1 => 2 + k,
+                    _ => 2 + ((j * 13 + k * 5 + p * 29) % 250),
+                } as u8;
+            }
+            b
+        }
+        let mut acpi = [0u8; GSP_SYSTEM_INFO_ACPI_BYTES];
+        for (i, v) in acpi.iter_mut().enumerate() {
+            *v = if i == 0 {
+                1
+            } else {
+                (((i * 7 + 3) % 251) + 1) as u8
+            };
+        }
+        let u8_ = |j, p| pat::<1>(j, p)[0];
+        let u16_ = |j, p| u16::from_le_bytes(pat::<2>(j, p));
+        let u32_ = |j, p| u32::from_le_bytes(pat::<4>(j, p));
+        let u64_ = |j, p| u64::from_le_bytes(pat::<8>(j, p));
+        let b = |j: usize, p: usize| (j >> p) & 1 == 1;
+
+        for image in 0..=PATTERNS {
+            let p = if image < PATTERNS { image } else { 0 };
+            let si = GspSetSystemInfo {
+                gpu_phys_addr: u64_(0, p),
+                gpu_phys_fb_addr: u64_(1, p),
+                gpu_phys_inst_addr: u64_(2, p),
+                gpu_phys_io_addr: u64_(3, p),
+                nv_domain_bus_device_func: u64_(4, p),
+                sim_access_buf_phys_addr: u64_(5, p),
+                notify_op_shared_surface_phys_addr: u64_(6, p),
+                pcie_atomics_op_mask: u64_(7, p),
+                console_mem_size: u64_(8, p),
+                max_user_va: u64_(9, p),
+                pci_config_mirror_base: u32_(10, p),
+                pci_config_mirror_size: u32_(11, p),
+                pci_device_id: u32_(12, p),
+                pci_sub_device_id: u32_(13, p),
+                pci_revision_id: u32_(14, p),
+                pcie_atomics_cpl_device_cap_mask: u32_(15, p),
+                oor_arch: u8_(16, p),
+                cl_pdb_properties: u64_(17, p),
+                chipset: u32_(18, p),
+                gpu_behind_bridge: b(19, p),
+                flr_supported: b(20, p),
+                b64b_bar0_supported: b(21, p),
+                mnoc_available: b(22, p),
+                chipset_l1ss_enable: u32_(23, p),
+                upstream_l0s_unsupported: b(24, p),
+                upstream_l1_unsupported: b(25, p),
+                upstream_l1_por_supported: b(26, p),
+                upstream_l1_por_mobile_only: b(27, p),
+                system_has_mux: b(28, p),
+                upstream_address_valid: u8_(29, p),
+                fhb_bus_info: GspBusInfo {
+                    device_id: u16_(30, p),
+                    vendor_id: u16_(31, p),
+                    subdevice_id: u16_(32, p),
+                    subvendor_id: u16_(33, p),
+                    revision_id: u8_(34, p),
+                },
+                chipset_id_info: GspBusInfo {
+                    device_id: u16_(35, p),
+                    vendor_id: u16_(36, p),
+                    subdevice_id: u16_(37, p),
+                    subvendor_id: u16_(38, p),
+                    revision_id: u8_(39, p),
+                },
+                hypervisor_type: u32_(40, p),
+                virtual_config_bits: u16_(41, p),
+                is_passthru: b(42, p),
+                sys_timer_offset_ns: u64_(43, p),
+                gsp_vf_info: GspVfInfo {
+                    total_vfs: u32_(44, p),
+                    first_vf_offset: u32_(45, p),
+                    first_vf_bar0_address: u64_(46, p),
+                    first_vf_bar1_address: u64_(47, p),
+                    first_vf_bar2_address: u64_(48, p),
+                    b64bit_bar0: b(49, p),
+                    b64bit_bar1: b(50, p),
+                    b64bit_bar2: b(51, p),
+                },
+                is_primary: b(52, p),
+                is_unix_hdmi_frl_compliance_enabled: b(53, p),
+                is_grid_build: b(54, p),
+                pcie_link_cap: u32_(55, p),
+                grid_build_csp: u32_(56, p),
+                preserve_video_memory_allocations: b(57, p),
+                tdr_event_supported: b(58, p),
+                feature_stretch_vblank_capable: b(59, p),
+                enable_dynamic_granularity_page_arrays: b(60, p),
+                clock_boost_supported: b(61, p),
+                host_page_size: u64_(62, p),
+                is_cmc_based_hws: b(63, p),
+                gsp_nocat_enabled: b(64, p),
+                s0ix_support: b(65, p),
+                window_channel_always_mapped: b(66, p),
+            };
+            // Image 7 is the only one encoded with an ACPI blob; images 0..7 pass `None`.
+            let acpi_in = (image == PATTERNS).then_some(&acpi[..]);
+            let mut buf = [0xa5u8; GSP_SET_SYSTEM_INFO_BYTES + 8];
+            let n = match acpi_in {
+                Some(a) => si.encode_with_acpi(Some(a), &mut buf).unwrap(),
+                None => si.encode(&mut buf).unwrap(),
+            };
+            assert_eq!(n, GSP_SET_SYSTEM_INFO_BYTES);
+            let want =
+                &GOLDEN[image * GSP_SET_SYSTEM_INFO_BYTES..(image + 1) * GSP_SET_SYSTEM_INFO_BYTES];
+            for (off, (&got, &exp)) in buf.iter().zip(want).enumerate() {
+                assert_eq!(
+                    got, exp,
+                    "image {image}: byte +{off:#x} differs from the 580 C header image"
+                );
+            }
+            // Bytes past the payload are untouched.
+            assert!(buf[GSP_SET_SYSTEM_INFO_BYTES..].iter().all(|&x| x == 0xa5));
+            assert_eq!(GspSetSystemInfo::decode(want).unwrap(), si);
+            let acpi_out = GspSetSystemInfo::acpi_method_data(want).unwrap();
+            match acpi_in {
+                Some(a) => {
+                    assert_eq!(acpi_out.len(), GSP_SYSTEM_INFO_ACPI_BYTES);
+                    assert_eq!(acpi_out, a);
+                    assert_eq!(acpi_out[0], 1, "bValid");
+                }
+                None => assert!(acpi_out.iter().all(|&x| x == 0)),
+            }
+        }
+        // A wrong-length ACPI blob is refused.
+        let mut buf = [0u8; GSP_SET_SYSTEM_INFO_BYTES];
+        assert_eq!(
+            GspSetSystemInfo::default().encode_with_acpi(Some(&acpi[1..]), &mut buf),
+            Err(Error::BadLength)
+        );
     }
 }

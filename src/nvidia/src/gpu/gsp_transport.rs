@@ -724,6 +724,10 @@ const fn align_up(value: u64, align: u64) -> u64 {
 /// Validated pre-boot plan produced by [`prepare_gsp_boot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GspBootPlan {
+    /// The GSP-RM wire ABI the plan was validated for (`.fwversion`, WPR meta, payload sizes).
+    /// [`execute_gsp_boot`] frames every boot RPC with it, and
+    /// [`execute_gsp_boot_with_abi`] refuses a different one.
+    pub abi: GspAbiVersion,
     pub profile: ChipProfile,
     pub fw_family: GspFirmwareChipFamily,
     pub radix3: GspRadix3Layout,
@@ -837,6 +841,7 @@ pub fn prepare_gsp_boot(
     };
 
     Ok(GspBootPlan {
+        abi,
         profile,
         fw_family,
         radix3,
@@ -849,6 +854,9 @@ pub fn prepare_gsp_boot(
 /// sends initial boot RPCs (`GSP_SET_SYSTEM_INFO`, `SET_REGISTRY`), drives the
 /// `GSP_RUN_CPU_SEQUENCER` (`0x1002`) + `GSP_INIT_DONE` (`0x1001`) handshake loop, and completes
 /// `GET_GSP_STATIC_INFO` + `GSP_INIT_POST_OBJGPU` into `BootPhase::Ready`.
+///
+/// Uses the ABI `plan` was prepared for (`plan.abi`), so the RPC framing always matches the
+/// firmware release and WPR metadata that [`prepare_gsp_boot`] validated.
 #[inline(never)]
 pub fn execute_gsp_boot<H: SequencerHost>(
     host: &mut H,
@@ -858,19 +866,14 @@ pub fn execute_gsp_boot<H: SequencerHost>(
     msgq_ring: &mut [u8],
     scratch: &mut [u8],
 ) -> Result<GspBootOutcome, NvStatus> {
-    execute_gsp_boot_with_abi(
-        host,
-        plan,
-        cfg,
-        cmdq_ring,
-        msgq_ring,
-        scratch,
-        GspAbiVersion::R580,
-    )
+    let abi = plan.abi;
+    execute_gsp_boot_with_abi(host, plan, cfg, cmdq_ring, msgq_ring, scratch, abi)
 }
 
 /// ABI-aware variant of [`execute_gsp_boot`]: frames all boot RPCs and `wait_for_rm_init_done`
-/// with either R620 MCTP/NVDM or R580 legacy framing according to `abi`.
+/// with either R620 MCTP/NVDM or R580 legacy framing according to `abi`. `abi` must equal
+/// `plan.abi`; a mismatch (e.g. a plan validated for 620 firmware sent with 580 framing) is
+/// `INVALID_ARGUMENT` before any register is written.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub fn execute_gsp_boot_with_abi<H: SequencerHost>(
@@ -882,7 +885,7 @@ pub fn execute_gsp_boot_with_abi<H: SequencerHost>(
     scratch: &mut [u8],
     abi: GspAbiVersion,
 ) -> Result<GspBootOutcome, NvStatus> {
-    if cfg.ring_pages < 2 || scratch.len() < MSG_PAGE_BYTES {
+    if abi != plan.abi || cfg.ring_pages < 2 || scratch.len() < MSG_PAGE_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     let mut indices = RingIndices::new(cfg.ring_pages);
@@ -2046,9 +2049,88 @@ mod tests {
         assert_eq!(summary.last_nocat.unwrap().error_code, 0x55);
     }
 
+    /// The live kernel path calls `execute_gsp_boot` with a plan prepared for `gsp_abi()`
+    /// (R620 by default). It must frame with the plan's ABI, not a hard-coded R580, and an
+    /// explicit ABI that disagrees with the plan must be refused before any BAR0 write.
+    #[test]
+    fn execute_gsp_boot_follows_plan_abi_and_rejects_mismatch() {
+        use crate::gpu::gsp_rpc::{
+            nvdm_header_type, MCTP_MAGIC, MSG_ELEM_HDR_620_NO_ENC, NVDM_TYPE_RM_RPC,
+        };
+        const RING_PAGES: u32 = 8;
+        let elf = build_sim_gsp_elf(b"620.73.04\0", ".fwsignature_tu10x", 0x2000);
+        let cfg = GspBootConfig {
+            boot_id: BootId::from_pmc_boot(0x1620_00a1, 0x1620_0000),
+            fb_size: 16 * 1024 * 1024 * 1024,
+            wpr_meta_dma: 0x1_0000_0000,
+            radix3_elf_dma: 0x1_1000_0000,
+            bootloader_dma: 0x1_2000_0000,
+            bootloader_size: 0x1000,
+            signature_dma: 0x1_3000_0000,
+            crash_report_dma: 0x1_4000_0000,
+            crash_report_size: GSP_CRASH_REPORT_BYTES as u32,
+            ring_pages: RING_PAGES,
+            max_poll_iters: 8,
+            confidential_compute: false,
+        };
+        let mut wpr_meta = GspFwWprMeta::zeroed();
+        let plan = prepare_gsp_boot(&elf, &cfg, &mut wpr_meta, GspAbiVersion::R620).unwrap();
+        assert_eq!(plan.abi, GspAbiVersion::R620);
+
+        // Mismatched explicit ABI: refused, and nothing touched BAR0.
+        let mut io = MockGspBar0::new();
+        let mut cmdq = vec![0u8; RING_PAGES as usize * MSG_PAGE_BYTES];
+        let mut msgq = vec![0u8; RING_PAGES as usize * MSG_PAGE_BYTES];
+        let mut scratch = vec![0u8; MSG_PAGE_BYTES];
+        assert_eq!(
+            execute_gsp_boot_with_abi(
+                &mut io,
+                plan,
+                &cfg,
+                &mut cmdq,
+                &mut msgq,
+                &mut scratch,
+                GspAbiVersion::R580,
+            ),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        assert!(io.regs.is_empty(), "no BAR0 write on ABI mismatch");
+        assert!(cmdq.iter().all(|&b| b == 0));
+
+        // Plain execute_gsp_boot uses plan.abi: every boot RPC carries the 620 MCTP header.
+        let mut rpc = RpcHeader::request(event::GSP_INIT_DONE, 0, 0, 0);
+        rpc.rpc_result = 0;
+        let mut pkt = [0u8; MSG_PAGE_BYTES];
+        let (pkt_len, _pages) =
+            pack_message_620(&mut pkt, NVDM_TYPE_RM_RPC, &rpc, &[], false, None).unwrap();
+        assert!(pkt_len >= MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES);
+        msgq[..MSG_PAGE_BYTES].copy_from_slice(&pkt);
+        io.regs.insert(msgq_head_reg(0).unwrap(), 1);
+        let outcome = execute_gsp_boot(&mut io, plan, &cfg, &mut cmdq, &mut msgq, &mut scratch)
+            .expect("plan-ABI boot succeeds");
+        assert_eq!(outcome.indices.phase, BootPhase::Ready);
+        assert_eq!(outcome.plan.abi, GspAbiVersion::R620);
+        for page in 0..outcome.indices.tx_head as usize {
+            let off = page * MSG_PAGE_BYTES;
+            let magic = u32::from_le_bytes(cmdq[off..off + 4].try_into().unwrap());
+            assert_eq!(
+                magic, MCTP_MAGIC,
+                "cmdq page {page} must use 620 MCTP framing"
+            );
+            let nvdm = u32::from_le_bytes(cmdq[off + 0x0c..off + 0x10].try_into().unwrap());
+            assert_eq!(
+                nvdm_header_type(nvdm),
+                NVDM_TYPE_RM_RPC,
+                "cmdq page {page} must be an RM RPC (NVDM type 0x25)"
+            );
+        }
+    }
+
     #[test]
     fn boot_gsp_rm_r620_uses_620_mctp_framing_end_to_end() {
-        use crate::gpu::gsp_rpc::{MCTP_MAGIC, MSG_ELEM_HDR_620_NO_ENC};
+        use crate::gpu::gsp_rpc::{
+            nvdm_header_type, MCTP_MAGIC, MSG_ELEM_HDR_620_NO_ENC, NVDM_TYPE_RM_RPC,
+        };
         const RING_PAGES: u32 = 8;
         let elf = build_sim_gsp_elf(b"620.73.04\0", ".fwsignature_tu10x", 0x2000);
         let mut io = MockGspBar0::new();
@@ -2061,7 +2143,8 @@ mod tests {
         let mut rpc = RpcHeader::request(event::GSP_INIT_DONE, 0, 0, 0);
         rpc.rpc_result = 0;
         let mut pkt = [0u8; MSG_PAGE_BYTES];
-        let (pkt_len, _pages) = pack_message_620(&mut pkt, 0, &rpc, &[], false, None).unwrap();
+        let (pkt_len, _pages) =
+            pack_message_620(&mut pkt, NVDM_TYPE_RM_RPC, &rpc, &[], false, None).unwrap();
         assert!(pkt_len >= MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES);
         msgq[..MSG_PAGE_BYTES].copy_from_slice(&pkt);
         io.regs.insert(msgq_head_reg(0).unwrap(), 1);
@@ -2103,6 +2186,12 @@ mod tests {
             assert_eq!(
                 magic, MCTP_MAGIC,
                 "cmdq page {page} must use 620 MCTP framing"
+            );
+            let nvdm = u32::from_le_bytes(cmdq[off + 0x0c..off + 0x10].try_into().unwrap());
+            assert_eq!(
+                nvdm_header_type(nvdm),
+                NVDM_TYPE_RM_RPC,
+                "cmdq page {page} must be an RM RPC (NVDM type 0x25)"
             );
         }
     }
