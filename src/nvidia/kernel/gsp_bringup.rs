@@ -35,7 +35,7 @@ use nv_rs_core::{
         gsp_image,
         gsp_rpc::{
             func, DupObjectPayload, FreePayload, GspAbiVersion, GspArgumentsCached,
-            GspSetSystemInfo, MapMemoryDmaPayload, Nvos46Params, RmAllocHeader, RmControlHeader,
+            GspSetSystemInfo, GspStaticInfoHandles, MapMemoryDmaPayload, Nvos46Params, RmAllocHeader, RmControlHeader,
             UnloadingGuestDriverPayload, ALLOC_ROOT_PAYLOAD_BYTES, DEFAULT_GSP_ABI,
             DUP_OBJECT_PAYLOAD_BYTES, FREE_PAYLOAD_BYTES, MAP_MEMORY_DMA_PAYLOAD_BYTES, NVOS46_BYTES,
             MSG_PAGE_BYTES, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
@@ -44,7 +44,10 @@ use nv_rs_core::{
         gsp_sequencer::SequencerHost,
         gsp_libos::{GspBootArgsLayout, LibosVersion},
         gsp_msgq::{GspQueueLayout, QueueMemory},
-        gsp_msgq_rpc::{execute_gsp_boot_msgq, GspRpcChannel, MsgqHost, GSP_MSGQ_SCRATCH_BYTES},
+        gsp_msgq_rpc::{
+            complete_gsp_boot, execute_gsp_boot_msgq, GspRpcChannel, MsgqHost,
+            GSP_MSGQ_SCRATCH_BYTES,
+        },
         gsp_transport::{self, GspBootConfig},
         registers::RegisterIo,
     },
@@ -83,6 +86,8 @@ const NOTE_GSP_FAMILY: u32 = 0x4753_0002;
 const NOTE_GSP_FW_STATUS: u32 = 0x4753_0003;
 const NOTE_GSP_SEQ_CMDS: u32 = 0x4753_0004;
 const NOTE_GSP_UNLOAD: u32 = 0x4753_0005;
+/// `complete_gsp_boot` result: `0` on success, otherwise the NV_STATUS it failed with.
+const NOTE_GSP_INIT_RM: u32 = 0x4753_0006;
 
 static mut GSP_ABI: GspAbiVersion = DEFAULT_GSP_ABI;
 
@@ -112,6 +117,10 @@ extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
+    fn nv_rs_gsp_sessions_lock();
+    fn nv_rs_gsp_sessions_unlock();
+    fn nv_rs_runtime_park(pci: *mut c_void);
+    fn nv_rs_runtime_is_owner_thread(pci: *mut c_void) -> bool;
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_unlock_ada_tensor() -> bool;
@@ -230,6 +239,8 @@ pub(crate) struct GspWorkspace {
     /// `GSP_SET_SYSTEM_INFO` contents. The workspace comes from `kvzalloc`, so this starts as
     /// all-zero, the same as `GspSetSystemInfo::default()`, without a stack copy.
     sysinfo: GspSetSystemInfo,
+    /// GSP-RM's internal client/device/subdevice handles from `GET_GSP_STATIC_INFO`.
+    static_handles: GspStaticInfoHandles,
 }
 
 struct HeapWorkspace(NonNull<GspWorkspace>);
@@ -1016,7 +1027,14 @@ impl GspRpcEngine {
 
 /// Persistent live GSP-RM RPC session for one Turing–Blackwell GPU.
 struct LiveGspSession {
+    /// Published: every field below is set and RPCs may use it. Set last, under the pool lock.
     active: bool,
+    /// Claimed by a boot in progress for `gpu_id`; not yet usable.
+    reserved: bool,
+    /// A boot for `gpu_id` failed and its GSP could not be confirmed stopped: the GPU may still
+    /// be running GSP-RM with addresses nvdriver leaked on purpose. It needs a reset (or driver
+    /// reload) before another boot; the slot stays claimed.
+    stuck: bool,
     gpu_id: u32,
     pci: *mut c_void,
     family: ArchFamily,
@@ -1041,6 +1059,8 @@ impl LiveGspSession {
     const fn empty() -> Self {
         Self {
             active: false,
+            reserved: false,
+            stuck: false,
             gpu_id: 0,
             pci: ptr::null_mut(),
             family: ArchFamily::Turing,
@@ -1134,19 +1154,37 @@ impl LiveGspSession {
             let _ = unsafe { nv_rs_clock_store_free(raw.cast()) };
         }
         self.active = false;
-        self.gpu_id = 0;
         self.pci = ptr::null_mut();
+        if engine_stopped {
+            self.reserved = false;
+            self.stuck = false;
+            self.gpu_id = 0;
+        } else {
+            // The GSP may still run with the addresses kept above: the GPU stays claimed
+            // (`stuck`), so no new boot starts against it until a reset or driver reload.
+            self.reserved = true;
+            self.stuck = true;
+        }
+    }
+
+    fn is_fatal(&self) -> bool {
+        // SAFETY: a published session's workspace stays valid until teardown, which runs under
+        // the same pool lock as every caller of this.
+        self.active && !self.workspace.is_null() && unsafe { (*self.workspace).engine.channel.fatal }
     }
 }
 
 struct GspSessionPool {
     sessions: [LiveGspSession; MAX_GSP_SESSIONS],
+    /// Set by [`teardown_all_gsp_sessions`] (driver shutdown): no slot is published after it.
+    closing: bool,
 }
 
 impl GspSessionPool {
     const fn new() -> Self {
         Self {
             sessions: [const { LiveGspSession::empty() }; MAX_GSP_SESSIONS],
+            closing: false,
         }
     }
 
@@ -1170,70 +1208,52 @@ impl GspSessionPool {
             .any(|s| s.active && (gpu_id == 0 || s.gpu_id == gpu_id))
     }
 
-    /// Exact lookup: unlike [`Self::has_active`], `0` is a real GPU id and not a wildcard.
-    fn has_session(&self, gpu_id: u32) -> bool {
-        self.sessions.iter().any(|s| s.active && s.gpu_id == gpu_id)
+    /// Claims a slot for booting `gpu_id` (exact match: `0` is a real GPU id here).
+    /// `Ok(None)`: a published session already owns the GPU and is reused. A fatal one needs a
+    /// reset first (595's `bFatalError`); a boot already in progress for it is `-EBUSY`.
+    fn reserve(&mut self, gpu_id: u32) -> Result<Option<usize>, i32> {
+        if let Some(s) = self.sessions.iter().find(|s| s.active && s.gpu_id == gpu_id) {
+            if s.is_fatal() {
+                return Err(status_errno(gsp_transport::NV_ERR_RESET_REQUIRED));
+            }
+            return Ok(None);
+        }
+        if self.closing {
+            return Err(-108); // -ESHUTDOWN
+        }
+        if self.sessions.iter().any(|s| s.stuck && s.gpu_id == gpu_id) {
+            return Err(status_errno(gsp_transport::NV_ERR_RESET_REQUIRED));
+        }
+        if self.sessions.iter().any(|s| s.reserved && s.gpu_id == gpu_id) {
+            return Err(-16);
+        }
+        let (index, slot) = self
+            .sessions
+            .iter_mut()
+            .enumerate()
+            .find(|(_, s)| !s.active && !s.reserved)
+            .ok_or(-12)?;
+        slot.reserved = true;
+        slot.gpu_id = gpu_id;
+        Ok(Some(index))
     }
 
+    /// Publishes a booted GPU into the slot [`Self::reserve`] claimed for it. Every field is
+    /// stored before `active` is set; the caller holds the pool lock throughout.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn install(
         &mut self,
-        gpu_id: u32,
+        index: usize,
         pci: *mut c_void,
         family: ArchFamily,
-        mut dma: LinuxDma,
+        dma: LinuxDma,
         wpr_dma: DmaBuffer,
         queue_dma: DmaBuffer,
         args_dma: DmaBuffer,
         mut workspace: HeapWorkspace,
-    ) -> Result<(), i32> {
-        if let Some(existing) = self
-            .sessions
-            .iter_mut()
-            .find(|s| s.active && s.gpu_id == gpu_id)
-        {
-            existing.teardown();
-        }
-        let Some(slot) = self.sessions.iter_mut().find(|s| !s.active) else {
-            // No slot will take these buffers. The GPU has already booted, so its GSP is
-            // running with these addresses: stop it first, exactly as the non-install path
-            // does. `DmaBuffer` has no `Drop`, so whatever cannot be released safely is
-            // leaked deliberately rather than freed under a live engine.
-            let engine_stopped = if pci.is_null() || !reset_gsp_falcon_applies_to(family) {
-                false
-            } else {
-                let mut host = GspPciHost {
-                    pci,
-                    reg_save_area: [0; 8],
-                    queue: None,
-                };
-                reset_gsp_falcon(&mut host).is_ok()
-            };
-            if engine_stopped {
-                let state = workspace.as_mut();
-                if let Some(b) = state.bootloader_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.crash_report_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.signature_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.radix3_dma.take() {
-                    b.release(&mut dma);
-                }
-                release_radix3_data(&mut state.radix3_data, &mut dma);
-                args_dma.release(&mut dma);
-                queue_dma.release(&mut dma);
-                wpr_dma.release(&mut dma);
-                let _ = dma.close_in_place();
-            }
-            return Err(-12);
-        };
-        slot.active = true;
-        slot.gpu_id = gpu_id;
+    ) {
+        let slot = &mut self.sessions[index];
         slot.pci = pci;
         slot.family = family;
         {
@@ -1251,7 +1271,57 @@ impl GspSessionPool {
         slot.wpr_dma = Some(wpr_dma);
         slot.queue_dma = Some(queue_dma);
         slot.args_dma = Some(args_dma);
-        Ok(())
+        slot.reserved = false;
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
+        slot.active = true;
+    }
+}
+
+/// The GSP session pool behind its kernel mutex (`nv_rs_gsp_sessions_lock`). Every access to
+/// [`GSP_SESSIONS`] goes through one of these, so publication, lookup, RPC forwarding and
+/// teardown are serialized. Lock order: the RM API / rmapi node mutex, then this one.
+struct PoolGuard(());
+
+impl PoolGuard {
+    fn lock() -> Self {
+        unsafe { nv_rs_gsp_sessions_lock() };
+        Self(())
+    }
+
+    fn pool(&mut self) -> &mut GspSessionPool {
+        // SAFETY: the pool mutex is held for this guard's lifetime.
+        unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) }
+    }
+}
+
+impl Drop for PoolGuard {
+    fn drop(&mut self) {
+        unsafe { nv_rs_gsp_sessions_unlock() };
+    }
+}
+
+/// A slot claimed for a boot in progress. Dropped without being published (any failed boot),
+/// it gives the slot back, unless the boot left a GSP it could not stop (`stuck`).
+struct SlotReservation {
+    index: usize,
+    armed: bool,
+    stuck: bool,
+}
+
+impl Drop for SlotReservation {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = PoolGuard::lock();
+            let slot = &mut guard.pool().sessions[self.index];
+            if !slot.active {
+                if self.stuck {
+                    slot.stuck = true;
+                } else {
+                    slot.reserved = false;
+                    slot.gpu_id = 0;
+                }
+            }
+        }
     }
 }
 
@@ -1259,42 +1329,49 @@ static mut GSP_SESSIONS: GspSessionPool = GspSessionPool::new();
 
 /// Returns `true` if `gpu_id` (or any GPU when `gpu_id == 0`) has an active live GSP-RM RPC session.
 pub fn has_active_session(gpu_id: u32) -> bool {
-    unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_active(gpu_id) }
-}
-
-/// Returns `true` if `gpu_id` (exact match, `0` included) has an active live GSP-RM
-/// session. `nv_rs_gpu_first_open` uses it to reuse a session instead of booting GSP a
-/// second time for a GPU that already owns one.
-pub fn has_session_for(gpu_id: u32) -> bool {
-    unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_session(gpu_id) }
-}
-
-/// Returns `true` if `gpu_id`'s live session saw a fatal GSP event (see
-/// `gsp_transport::classify_gsp_event`) and refuses every RPC until it is torn down.
-pub fn session_is_fatal(gpu_id: u32) -> bool {
-    unsafe {
-        (*ptr::addr_of!(GSP_SESSIONS))
-            .sessions
-            .iter()
-            .any(|s| {
-                s.active
-                    && s.gpu_id == gpu_id
-                    && !s.workspace.is_null()
-                    && (*s.workspace).engine.channel.fatal
-            })
-    }
+    PoolGuard::lock().pool().has_active(gpu_id)
 }
 
 /// Returns `true` if any Turing–Blackwell GPU has an active live GSP-RM RPC session.
 pub fn any_active_session() -> bool {
-    unsafe { (*ptr::addr_of!(GSP_SESSIONS)).any_active() }
+    PoolGuard::lock().pool().any_active()
 }
 
 /// Sends `UNLOADING_GUEST_DRIVER` (`0x2f`) and tears down the live GSP-RM session for `gpu_id`.
 #[inline(never)]
 pub fn teardown_gsp_rm(gpu_id: u32) {
-    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-    if let Some(session) = pool.by_gpu_mut(gpu_id) {
+    let mut guard = PoolGuard::lock();
+    if let Some(session) = guard.pool().by_gpu_mut(gpu_id) {
+        session.teardown();
+    }
+}
+
+/// Runtime-engine owners keep their first-open thread parked for the GPU's lifetime (as the
+/// pre-GSP runtimes do in `bar1_bringup`): it serves stop requests and tears the session down
+/// when asked. Call it only from that thread, with the RM API lock held, after
+/// [`boot_gsp_rm`] published a session. GR-reset and HSHUB requests are answered with
+/// `-ENOSYS`, as `nv_rs_runtime_park` does: GSP-RM owns those engines.
+#[inline(never)]
+pub fn park_runtime_session(pci: *mut c_void) {
+    if !unsafe { nv_rs_runtime_is_owner_thread(pci) } {
+        return;
+    }
+    unsafe { nv_rs_runtime_park(pci) };
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    if gpu_id != u32::MAX {
+        teardown_gsp_rm_exact(gpu_id);
+    }
+}
+
+/// Like [`teardown_gsp_rm`], but `0` is a real GPU id rather than "first active session".
+fn teardown_gsp_rm_exact(gpu_id: u32) {
+    let mut guard = PoolGuard::lock();
+    if let Some(session) = guard
+        .pool()
+        .sessions
+        .iter_mut()
+        .find(|s| s.active && s.gpu_id == gpu_id)
+    {
         session.teardown();
     }
 }
@@ -1302,8 +1379,9 @@ pub fn teardown_gsp_rm(gpu_id: u32) {
 /// Tears down all live GSP-RM sessions (sending `UNLOADING_GUEST_DRIVER` on each) during shutdown.
 #[inline(never)]
 pub fn teardown_all_gsp_sessions() {
-    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-    for session in pool.sessions.iter_mut() {
+    let mut guard = PoolGuard::lock();
+    guard.pool().closing = true;
+    for session in guard.pool().sessions.iter_mut() {
         if session.active {
             session.teardown();
         }
@@ -1324,8 +1402,10 @@ pub fn forward_escape(
     top: &mut [u8],
     params: &mut [u8],
 ) -> Option<NvStatus> {
-    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-    let session = pool.by_gpu_mut(gpu_id)?;
+    // Held for the whole RPC: teardown cannot free the workspace or queues underneath it, and
+    // no other caller can consume this RPC's reply.
+    let mut guard = PoolGuard::lock();
+    let session = guard.pool().by_gpu_mut(gpu_id)?;
     if !session.active || session.pci.is_null() || session.workspace.is_null() {
         return None;
     }
@@ -1499,10 +1579,14 @@ pub const fn is_gsp_rm_arch(boot_id: &BootId) -> bool {
 /// 4. Allocates DMA-coherent WPR2 metadata and `cmdq`/`msgq` page rings.
 /// 5. Writes `NV_PGSP_QUEUE_HEAD/TAIL` + `NV_PGSP_FALCON_MAILBOX0/1` and runs the
 ///    `GSP_RUN_CPU_SEQUENCER` (`0x1002`) + `GSP_INIT_DONE` (`0x1001`) RPC handshake loop.
-/// 6. When `level >= 9` (runtime mode), installs a persistent live `GspRpcSession` so
-///    RM ioctls forward over the GSP command queue until teardown sends `UNLOADING_GUEST_DRIVER`.
+/// 6. Runs the post-`INIT_DONE` init RPCs (`complete_gsp_boot`).
+/// 7. When `level >= 9` (runtime mode), publishes a persistent live session so RM ioctls
+///    forward over the GSP command queue until teardown sends `UNLOADING_GUEST_DRIVER`.
+///
+/// Returns `Ok(true)` when this call published a new session, `Ok(false)` when it reused one
+/// or ran without keeping a session.
 #[inline(never)]
-pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), i32> {
+pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<bool, i32> {
     let family = boot_id.arch_family().ok_or(-95)?;
     if !family.uses_gsp_rm() {
         return Err(-95);
@@ -1521,17 +1605,27 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         return Err(-95);
     }
 
-    // A live session already owns this GPU's GSP, so a second open of the node must reuse
-    // it. Booting again would hand GSP a second set of payload addresses, and
-    // `GspSessionPool::install` would then tear down (reset included) the session it had
-    // just created, publishing a session whose engine is stopped.
-    if level >= 9 && has_session_for(unsafe { nv_rs_pci_gpu_id(pci) }) {
-        // ...unless that session is fatal: like 595's `bFatalError`, it needs a reset first.
-        if session_is_fatal(unsafe { nv_rs_pci_gpu_id(pci) }) {
-            return Err(status_errno(gsp_transport::NV_ERR_RESET_REQUIRED));
+    // Runtime mode keeps the session: claim its slot first, under the pool lock. A live
+    // session already owning this GPU's GSP is reused (booting again would hand GSP a second
+    // set of payload addresses), and a second boot of the same GPU is refused while one runs.
+    // The lock is not held across the boot itself; the slot only becomes visible to RPCs
+    // once `install` has filled it in.
+    let mut reservation = if level >= 9 {
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+        if gpu_id == u32::MAX {
+            return Err(-19);
         }
-        return Ok(());
-    }
+        match PoolGuard::lock().pool().reserve(gpu_id)? {
+            None => return Ok(false),
+            Some(index) => Some(SlotReservation {
+                index,
+                armed: true,
+                stuck: false,
+            }),
+        }
+    } else {
+        None
+    };
 
     // The shared-memory msgq transport carries the legacy GSP_MSG_QUEUE_ELEMENT framing only
     // (R580/R595). R620's MCTP framing has not been ported to it, and the old BAR0-indexed
@@ -1744,7 +1838,6 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             &state.tx_payload[..reg_len],
         )
         .map_err(status_errno)?;
-        drop(host);
         unsafe {
             nv_rs_bringup_note(
                 pci,
@@ -1753,48 +1846,76 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             );
             nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 3);
         }
+        // kgspInitRm after GSP_INIT_DONE: SET_GUEST_SYSTEM_INFO and GET_GSP_STATIC_INFO must
+        // succeed before the session is usable (and published).
+        let init = complete_gsp_boot(
+            &mut state.engine.channel,
+            &mut host,
+            &mut state.scratch,
+            &mut state.tx_payload,
+            &mut state.rx_payload,
+        );
+        drop(host);
+        let note = match &init {
+            Ok(_) => 0,
+            Err(st) => st.0,
+        };
+        unsafe { nv_rs_bringup_note(pci, NOTE_GSP_INIT_RM, note) };
+        state.static_handles = init.map_err(status_errno)?;
+        unsafe { nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 4) };
         Ok(())
     })();
 
-    match outcome_res {
-        Ok(()) if level >= 9 => {
-            let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-            let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-            pool.install(gpu_id, pci, family, dma, wpr_dma, queue_dma, args_dma, ws)
-        }
-        res => {
-            // A GSP that failed to boot, or booted but will not be kept, may still be
-            // running with the CrashCat/radix3/signature addresses in its registers.
-            // Stop it before handing those pages back to the allocator, or the device
-            // can write into memory the kernel has already reused. A failure that never
-            // reached the register lease cannot have handed GSP anything, so it releases
-            // without a reset instead of leaking when the lock has been lost for good.
-            if !bootstrap_begun || stop_gsp_engine(lease, family) {
-                let state = ws.as_mut();
-                if let Some(b) = state.bootloader_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.crash_report_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.signature_dma.take() {
-                    b.release(&mut dma);
-                }
-                if let Some(b) = state.radix3_dma.take() {
-                    b.release(&mut dma);
-                }
-                release_radix3_data(&mut state.radix3_data, &mut dma);
-                args_dma.release(&mut dma);
-                queue_dma.release(&mut dma);
-                wpr_dma.release(&mut dma);
-                let _ = dma.close_in_place();
-            }
-            // With no confirmation that the engine stopped, every payload buffer stays
-            // allocated: leaking them is preferable to a device writing into pages the
-            // kernel has already reused.
-            res.map(|_| ())
+    // Publish under the pool lock, unless a driver shutdown began during the boot: a
+    // shutdown either finds this session published (and tears it down) or this boot sees
+    // `closing` here and stops its GSP below.
+    if let (Ok(()), Some(slot)) = (&outcome_res, reservation.as_mut()) {
+        let mut guard = PoolGuard::lock();
+        if !guard.pool().closing {
+            guard
+                .pool()
+                .install(slot.index, pci, family, dma, wpr_dma, queue_dma, args_dma, ws);
+            slot.armed = false;
+            return Ok(true);
         }
     }
+    let res = match outcome_res {
+        Ok(()) if level >= 9 => Err(-108), // -ESHUTDOWN: not published
+        Ok(()) => Ok(false),
+        Err(e) => Err(e),
+    };
+    // A GSP that failed to boot, or booted but will not be kept, may still be running with
+    // the CrashCat/radix3/signature addresses in its registers. Stop it before handing those
+    // pages back to the allocator, or the device can write into memory the kernel has already
+    // reused. A failure that never reached the register lease cannot have handed GSP
+    // anything, so it releases without a reset instead of leaking when the lock has been lost
+    // for good.
+    if !bootstrap_begun || stop_gsp_engine(lease, family) {
+        let state = ws.as_mut();
+        if let Some(b) = state.bootloader_dma.take() {
+            b.release(&mut dma);
+        }
+        if let Some(b) = state.crash_report_dma.take() {
+            b.release(&mut dma);
+        }
+        if let Some(b) = state.signature_dma.take() {
+            b.release(&mut dma);
+        }
+        if let Some(b) = state.radix3_dma.take() {
+            b.release(&mut dma);
+        }
+        release_radix3_data(&mut state.radix3_data, &mut dma);
+        args_dma.release(&mut dma);
+        queue_dma.release(&mut dma);
+        wpr_dma.release(&mut dma);
+        let _ = dma.close_in_place();
+    } else if let Some(slot) = reservation.as_mut() {
+        // With no confirmation that the engine stopped, every payload buffer stays allocated
+        // (better leaked than written by a device into reused pages), and the GPU stays
+        // claimed so no new boot runs against a GSP that may still be live.
+        slot.stuck = true;
+    }
+    res
 }
 
 #[cfg(test)]

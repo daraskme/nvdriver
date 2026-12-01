@@ -29,6 +29,8 @@ struct nv_rs_gpu_owner {
     bool open_registered;
     bool registered,owns_pci;
     struct mutex runtime_lock;
+    /* The first-open thread while it runs (see nv_rs_runtime_is_owner_thread). */
+    struct task_struct *runtime_task;
     struct completion runtime_ready;
     struct completion runtime_stop;
     struct completion runtime_stopped;
@@ -173,8 +175,11 @@ u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci)
 static int runtime_kthread_fn(void *data)
 {
     struct nv_rs_gpu_owner *owner = data;
-    int err = nv_rs_gpu_first_open(&owner->key);
+    int err;
     int i;
+    WRITE_ONCE(owner->runtime_task, current);
+    err = nv_rs_gpu_first_open(&owner->key);
+    WRITE_ONCE(owner->runtime_task, NULL);
     if (!owner->runtime_parked) {
         owner->runtime_error = err ? err : -EIO;
         complete(&owner->runtime_ready);
@@ -236,6 +241,13 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
         return 2;
     nv_rs_rm_api_lock();
     return 0;
+}
+
+/* True on the runtime first-open thread of the owner of `pci`: only that thread may park. */
+bool nv_rs_runtime_is_owner_thread(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    return owner && READ_ONCE(owner->runtime_task) == current;
 }
 
 void nv_rs_runtime_park(struct nv_rs_pci *pci)
@@ -428,6 +440,12 @@ void nv_rs_firmware_release(void *handle)
 }
 void nv_rs_rm_api_lock(void) { mutex_lock(&rm_api); }
 void nv_rs_rm_api_unlock(void) { mutex_unlock(&rm_api); }
+/* Serializes the Rust GSP-RM session pool: slot reservation, publication, lookup, RPC
+ * forwarding and teardown. Order: the RM API / rmapi node mutex first, then this one; it is
+ * never held across a GSP boot (the boot reserves a slot, drops it, and publishes later). */
+static DEFINE_MUTEX(gsp_sessions);
+void nv_rs_gsp_sessions_lock(void) { mutex_lock(&gsp_sessions); }
+void nv_rs_gsp_sessions_unlock(void) { mutex_unlock(&gsp_sessions); }
 unsigned long nv_rs_gpu_registry_lock(void)
 { unsigned long flags;spin_lock_irqsave(&registry_lock,flags);return flags; }
 void nv_rs_gpu_registry_unlock(unsigned long flags)

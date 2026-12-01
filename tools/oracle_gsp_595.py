@@ -61,6 +61,8 @@ STRUCTS = (
     "LibosMemoryRegionInitArgument",
     "msgqTxHeader",
     "msgqRxHeader",
+    "rpc_set_guest_system_info_v03_00",
+    "rpc_set_guest_system_info_ext_v25_1B",
 )
 # Structures that exist only in some releases (skipped, not an error, where absent).
 OPTIONAL_STRUCTS = ("NVOS46_PARAMETERS_v2C_05",)
@@ -126,6 +128,10 @@ RUST_LAYOUT_CHECKS = (
     ("MSGQ_TX_HEADER_BYTES", "595", "sizeof.msgqTxHeader"),
     ("MSGQ_TX_WRITE_PTR_OFFSET", "595", "msgqTxHeader.writePtr"),
     ("MSGQ_RX_HEADER_BYTES", "595", "sizeof.msgqRxHeader"),
+    ("SET_GUEST_SYSTEM_INFO_BYTES", "580", "sizeof.rpc_set_guest_system_info_v03_00"),
+    ("SET_GUEST_SYSTEM_INFO_BYTES", "595", "sizeof.rpc_set_guest_system_info_v03_00"),
+    ("SET_GUEST_SYSTEM_INFO_EXT_BYTES", "580", "sizeof.rpc_set_guest_system_info_ext_v25_1B"),
+    ("SET_GUEST_SYSTEM_INFO_EXT_BYTES", "595", "sizeof.rpc_set_guest_system_info_ext_v25_1B"),
 )
 
 # VGX (vGPU/RPC) version each release negotiates (`vgpu_version.h`); it selects the RPC

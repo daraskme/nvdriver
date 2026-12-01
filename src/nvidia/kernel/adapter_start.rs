@@ -1728,7 +1728,18 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                 } else {
                     unsafe { nv_rs_bringup_level() }
                 };
-                return crate::gsp_bringup::boot_gsp_rm(&lease, boot_id, level);
+                let published = crate::gsp_bringup::boot_gsp_rm(&lease, boot_id, level)?;
+                // The runtime first-open thread must park like the pre-GSP runtimes, or the
+                // owner reports the open as failed (-EIO) while the session stays published.
+                // Parking hands the RM API lock back while idle and retakes it to tear down.
+                #[cfg(not(nv_rs_edu_guest))]
+                if runtime && published {
+                    let _api = unsafe { ApiGuard::acquire() };
+                    crate::gsp_bringup::park_runtime_session(lease.pci_token());
+                }
+                #[cfg(nv_rs_edu_guest)]
+                let _ = published;
+                return Ok(());
             }
             if let Some(legacy_profile) =
                 nv_rs_core::gpu::legacy_hal::chip::profile_for_pmc_boot(boot.boot0, boot.boot42)

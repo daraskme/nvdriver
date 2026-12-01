@@ -161,11 +161,20 @@ transport, and the old BAR0-indexed ring did not match NVIDIA's protocol in any 
 
 ### Remaining gaps (R580/R595)
 
-- **Boot completion.** After `GSP_INIT_DONE`, NVIDIA sends `SET_GUEST_SYSTEM_INFO` (version
-  handshake: driver version, branch and title strings, VGX version, retried with the host's VGX
-  version) and `SET_GUEST_SYSTEM_INFO_EXT`. It then sends a synchronous `GET_GSP_STATIC_INFO`
-  with a full-size buffer (0x700 / 0x638). The new boot stops at `GSP_INIT_DONE`, so the session
-  has none of that state.
+- **Boot completion (partial).** After `GSP_INIT_DONE` the kernel boot runs
+  `complete_gsp_boot`, the physical-GPU part of `kgspInitRm`: `SET_GUEST_SYSTEM_INFO` (580: VGX
+  0x2B.0x13, 595: 0x2D.0x03, with the release's driver, branch and title strings), then a
+  synchronous full-size `GET_GSP_STATIC_INFO` (0x700 / 0x638). `SET_GUEST_SYSTEM_INFO_EXT` is
+  vGPU-only (`GPU_GET_VGPU_RPC` is NULL on a physical GPU) and is not sent. Reply results are
+  mapped as `_issueRpcAndWait` maps them (VMIOP-range results become `NV_ERR_GENERIC`). If GSP-RM
+  asks for another VGX version at or above 0x25.0x0E, the reply buffer is sent back unchanged
+  as NVIDIA does; because nvdriver only has the release's RPC encoders (NVIDIA would switch
+  them with `rpcSetIpVersion`), a negotiated version other than the release's is then refused
+  with `NOT_SUPPORTED`. Not reproduced: the three `LOG` RPCs NVIDIA sends when the host VGX is
+  too old, and the retry's header result fields (nvdriver sends fresh ones). Any failure stops
+  GSP; the session is published only after both RPCs succeed. Only the internal client, device
+  and subdevice handles are kept from the static info: the rest of `GspStaticConfigInfo` (FB
+  layout, engine and GR info, BAR sizes) is not applied to any GPU state yet.
 - **`GSP_SET_SYSTEM_INFO` contents.** It is the full-size structure, but every field is zero
   (no BAR addresses, PCI IDs, `maxUserVa`, `hostPageSize`).
 - **Turing cold boot (blocking).** NVIDIA's `kgspBootstrap_TU102` order is: FRTS (when
@@ -177,11 +186,30 @@ transport, and the old BAR0-indexed ring did not match NVIDIA's protocol in any 
   to the MAILBOX. NVIDIA builds FMC boot parameters, puts the libos address in their
   `bootArgsOffset`, and writes the FMC-parameter address to the MAILBOX. (Not reachable yet:
   those families have no bundled bootloader, so boot stops earlier.)
-- **Session locking.** Nothing serialises send, receive and teardown on one session. `install`
-  marks a slot active before filling it, and first-open runs outside the RMAPI mutex.
-  `session_is_fatal` now reads the engine through the session's workspace. Two RPCs in flight on the same session can
-  consume each other's replies, and the pre-send event drain drops another caller's reply as
-  stale. A teardown can also free a workspace another caller is still using.
+- **Session locking (coarse).** One kernel mutex (`nv_rs_gsp_sessions_lock`) guards the
+  session pool. A runtime boot claims its slot under it: a live session is reused, a fatal one
+  is refused with `RESET_REQUIRED`, a concurrent boot of the same GPU gets `-EBUSY`, and a GPU
+  whose failed boot left a GSP that could not be confirmed stopped stays claimed (`stuck`) and is
+  refused with `RESET_REQUIRED`. The lock is dropped for the boot itself and retaken to publish
+  the slot, with `active` set after every other field. After `teardown_all_gsp_sessions`
+  (shutdown) nothing is published; a boot that finishes later stops its GSP. Lookup,
+  `forward_escape` (for the whole RPC) and teardown hold the lock. Lock order: RM API / rmapi
+  node mutex, then the session mutex. It is one lock for all GPUs, so RPCs to different GPUs
+  are serialized. A teardown that cannot confirm the GSP stopped (today: every family but
+  Turing, whose `kflcnReset` is the only one ported) also leaves the GPU `stuck`, so it needs a
+  reset or driver reload before the next boot. Boots below runtime level (`bringup` 1..8) take
+  no slot and so record no `stuck` state.
+- **Runtime first-open.** With `runtime_engines=1` the first open runs in the owner's runtime
+  thread, which must park (as the pre-GSP runtimes do) or the open fails with `-EIO`. After
+  publishing, that thread now takes the RM API lock and parks in `nv_rs_runtime_park`; on a stop
+  request it tears its session down. GR-reset and HSHUB requests are answered with `-ENOSYS`.
+  Still open (found by review, pre-existing in the C owner lifecycle): a session published
+  first through the diagnostic node is reused by the runtime thread without parking, so that
+  open still fails with `-EIO`; the last GPU fd release tears the session down while the owner
+  stays `runtime_started`; a PCI remove racing the first open can miss its stop request; and
+  with runtime PM, a resume that restarts the runtime can wait on a worker that is itself
+  waiting for that resume. Publication, reuse and teardown need to follow the runtime owner's
+  state.
 - **Multi-GPU routing.** `forward_escape` is called with GPU 0, which means "first active
   session", so with several GPUs an ioctl can reach the wrong one. This was already the case
   before these changes.

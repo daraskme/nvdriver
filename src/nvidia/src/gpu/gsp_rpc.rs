@@ -1653,6 +1653,115 @@ impl GspSetSystemInfo {
     }
 }
 
+/// `rpc_set_guest_system_info_v03_00` (580 and 595): six `NvU32` then three 0x100-byte strings.
+pub const SET_GUEST_SYSTEM_INFO_BYTES: usize = 0x318;
+/// `rpc_set_guest_system_info_ext_v25_1B` (the version both 580 and 595 select).
+pub const SET_GUEST_SYSTEM_INFO_EXT_BYTES: usize = 0x10c;
+/// `NV0000_CTRL_CMD_SYSTEM_GET_VGX_SYSTEM_INFO_BUFFER_SIZE`: each string buffer.
+pub const GUEST_INFO_STRING_BYTES: usize = 0x100;
+/// `func::SET_GUEST_SYSTEM_INFO_EXT` (`NV_VGPU_MSG_FUNCTION_SET_GUEST_SYSTEM_INFO_EXT = 64`).
+pub const FUNC_SET_GUEST_SYSTEM_INFO_EXT: u32 = 64;
+/// `NV_VGPU_GRIDSW_VERSION_MIN_SUPPORTED_INTERNAL_MAJOR/MINOR` (580 and 595).
+pub const VGX_MIN_SUPPORTED: (u32, u32) = (0x25, 0x0e);
+
+/// `RPC_VERSION_FROM_VGX_VERSION(major, minor)`.
+pub const fn rpc_version_from_vgx(major: u32, minor: u32) -> u32 {
+    ((major & 0xff) << 24) | ((minor & 0xff) << 16)
+}
+
+/// What CPU-RM tells GSP-RM about itself in `SET_GUEST_SYSTEM_INFO` / `_EXT`
+/// (`RmRpcSetGuestSystemInfo`, `rpcSetGuestSystemInfoExt_v25_1B`): the release's
+/// `VGX_MAJOR/MINOR_VERSION_NUMBER`, `NV_VERSION_STRING`, `NV_BUILD_BRANCH_VERSION`,
+/// `NV_DISPLAY_DRIVER_TITLE`, `NV_BUILD_CHANGELIST_NUM` and `STRINGIZE(NV_BUILD_BRANCH)`.
+///
+/// 595.99.02's values were read from the shipped `nv-kernel.o_binary` on this host: its
+/// `RmRpcSetGuestSystemInfo` stores VGX 0x2d/0x03, string lengths 0x100 and changelist 0, and
+/// its title string is "Private r597_06 rel/gpu_drv/r595/r597_06-386 unknown" (a
+/// non-buildmeister build: `NV_BUILD_TYPE_NON_BM` and `DVS_SW_CHANGELIST = 0`). 580.178.04's
+/// strings follow the same pattern from its `nvBldVer.h`; no 580 binary was available to
+/// confirm them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestDriverInfo {
+    pub vgx: (u32, u32),
+    pub driver_version: &'static [u8],
+    pub branch_version: &'static [u8],
+    pub title: &'static [u8],
+    pub changelist: u32,
+    pub branch: &'static [u8],
+}
+
+impl GuestDriverInfo {
+    pub const fn for_abi(abi: GspAbiVersion) -> Option<Self> {
+        match abi {
+            GspAbiVersion::R580 => Some(Self {
+                vgx: (0x2b, 0x13),
+                driver_version: b"580.178.04",
+                branch_version: b"rel/gpu_drv/r580/r582_73-627",
+                title: b"Private r582_73 rel/gpu_drv/r580/r582_73-627 unknown",
+                changelist: 0,
+                branch: b"r582_73",
+            }),
+            GspAbiVersion::R595 => Some(Self {
+                vgx: (0x2d, 0x03),
+                driver_version: b"595.99.02",
+                branch_version: b"rel/gpu_drv/r595/r597_06-386",
+                title: b"Private r597_06 rel/gpu_drv/r595/r597_06-386 unknown",
+                changelist: 0,
+                branch: b"r597_06",
+            }),
+            GspAbiVersion::R620 => None,
+        }
+    }
+
+    /// `rpc_set_guest_system_info_v03_00` with VGX version `vgx` (the release's own, or the
+    /// one GSP-RM asked for when it rejected ours).
+    pub fn encode_system_info(&self, vgx: (u32, u32), out: &mut [u8]) -> Result<usize, Error> {
+        if out.len() < SET_GUEST_SYSTEM_INFO_BYTES {
+            return Err(Error::BufferTooSmall);
+        }
+        let out = &mut out[..SET_GUEST_SYSTEM_INFO_BYTES];
+        zero_slice(out);
+        wr_u32(out, 0x00, vgx.0);
+        wr_u32(out, 0x04, vgx.1);
+        wr_u32(out, 0x08, GUEST_INFO_STRING_BYTES as u32);
+        wr_u32(out, 0x0c, GUEST_INFO_STRING_BYTES as u32);
+        wr_u32(out, 0x10, GUEST_INFO_STRING_BYTES as u32);
+        wr_u32(out, 0x14, self.changelist);
+        put_cstr(&mut out[0x18..0x118], self.driver_version);
+        put_cstr(&mut out[0x118..0x218], self.branch_version);
+        put_cstr(&mut out[0x218..0x318], self.title);
+        Ok(SET_GUEST_SYSTEM_INFO_BYTES)
+    }
+
+    /// `rpc_set_guest_system_info_ext_v25_1B`: branch, the GPU's PCI domain/bus/device and
+    /// `gridBuildCsp` (0: not a GRID build).
+    pub fn encode_system_info_ext(
+        &self,
+        domain: u32,
+        bus: u16,
+        device: u16,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        if out.len() < SET_GUEST_SYSTEM_INFO_EXT_BYTES {
+            return Err(Error::BufferTooSmall);
+        }
+        let out = &mut out[..SET_GUEST_SYSTEM_INFO_EXT_BYTES];
+        zero_slice(out);
+        put_cstr(&mut out[..0x100], self.branch);
+        wr_u32(out, 0x100, domain);
+        wr_u16(out, 0x104, bus);
+        wr_u16(out, 0x106, device);
+        wr_u32(out, 0x108, 0);
+        Ok(SET_GUEST_SYSTEM_INFO_EXT_BYTES)
+    }
+}
+
+/// `portStringCopy` into a zeroed fixed buffer: copies up to `dst.len() - 1` bytes, leaving a NUL.
+fn put_cstr(dst: &mut [u8], s: &[u8]) {
+    let n = s.len().min(dst.len().saturating_sub(1));
+    copy_slice(&mut dst[..n], &s[..n]);
+}
+
 /// `{ NvU64 pa; NvU64 size; }` regions inside `GSP_ARGUMENTS_CACHED`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct GspMemRegion {

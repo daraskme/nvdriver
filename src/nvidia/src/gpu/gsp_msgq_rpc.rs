@@ -14,10 +14,14 @@
 //!   address, start GSP, link the status queue once GSP has created it (`GspStatusQueueInit`),
 //!   then wait for `GSP_INIT_DONE` (RPC sequence 0).
 use super::gsp_boot::{bootstrap_riscv_os_early, GspBootstrapClass, GspRiscvBootstrapArgs};
-use super::gsp_msgq::{GspMsgQueue, QueueMemory, GSP_QUEUE_ELEMENT_SIZE_MAX, NV_ERR_BUSY_RETRY};
+use super::gsp_msgq::{
+    GspMsgQueue, QueueMemory, GSP_QUEUE_ELEMENT_SIZE_MAX, NV_ERR_BUSY_RETRY, NV_ERR_INVALID_DATA,
+};
 use super::gsp_rpc::{
-    event, func, ContinuationSplitter, GspAbiVersion, GspPostNocatRecord, RpcHeader,
-    MSG_ELEM_HEADER_BYTES, NV_PGSP_QUEUE_HEAD_0, RPC_HEADER_BYTES,
+    event, func, rpc_version_from_vgx, ContinuationSplitter, GspAbiVersion, GspPostNocatRecord,
+    GspStaticInfoHandles, GuestDriverInfo, RpcHeader, GSP_STATIC_INFO_BYTES_580,
+    GSP_STATIC_INFO_BYTES_595, MSG_ELEM_HEADER_BYTES, NV_PGSP_QUEUE_HEAD_0, RPC_HEADER_BYTES,
+    VGX_MIN_SUPPORTED,
 };
 use super::gsp_sequencer::SequencerHost;
 use super::gsp_transport::{
@@ -276,16 +280,41 @@ impl GspRpcChannel {
         rx_out: &mut [u8],
         expected_rx_len: usize,
     ) -> Result<(NvStatus, usize), NvStatus> {
+        self.call_full(host, scratch, function, tx_payload, rx_out, expected_rx_len)
+            .map(|(hdr, got)| (NvStatus(hdr.rpc_result), got))
+    }
+
+    /// [`Self::call`], returning the primary reply's whole RPC header (for callers that look
+    /// at `rpc_result_private`, such as `SET_GUEST_SYSTEM_INFO`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_full<H: MsgqHost>(
+        &mut self,
+        host: &mut H,
+        scratch: &mut [u8],
+        function: u32,
+        tx_payload: &[u8],
+        rx_out: &mut [u8],
+        expected_rx_len: usize,
+    ) -> Result<(RpcHeader, usize), NvStatus> {
         if self.fatal {
             return Err(NV_ERR_RESET_REQUIRED);
         }
         self.drain_events(host, scratch)?;
-        let (first, sent) = self.send_large(host, scratch, function, tx_payload)?;
+        // `_issueRpcAndWait`: a send that gives up on a full queue reports NV_ERR_GENERIC, not
+        // BUSY_RETRY (which NVIDIA found turns stuck queues into app hangs).
+        let (first, sent) = self
+            .send_large(host, scratch, function, tx_payload)
+            .map_err(|e| {
+                if e == NV_ERR_BUSY_RETRY {
+                    NV_ERR_GENERIC
+                } else {
+                    e
+                }
+            })?;
         let cap = expected_rx_len.min(rx_out.len());
         let p = GSP_MSGQ_PAYLOAD_OFFSET;
         // The primary reply carries the first sequence.
         let (reply, plen) = self.wait_reply(host, scratch, function, first)?;
-        let status = NvStatus(reply.rpc_result);
         let mut got = plen.min(cap);
         copy_bytes(&mut rx_out[..got], &scratch[p..p + got]);
         // A request that went out in several records gets its reply back the same way
@@ -301,7 +330,7 @@ impl GspRpcChannel {
             got += take;
             records -= 1;
         }
-        Ok((status, got))
+        Ok((reply, got))
     }
 
     /// `kgspWaitForRmInitDone`: waits for `GSP_INIT_DONE` with RPC sequence 0
@@ -346,6 +375,126 @@ impl GspRpcChannel {
         }
         Err(NV_ERR_TIMEOUT)
     }
+}
+
+/// `NV_ERR_GENERIC`.
+pub const NV_ERR_GENERIC: NvStatus = NvStatus(0xFFFF);
+
+/// `_issueRpcAndWait`'s view of a reply's `rpc_result`: values in the VMIOP range
+/// (at or above `DRF_BASE(NV_VGPU_MSG_RESULT__VMIOP)` = `0xFF000000`) other than
+/// `RPC_API_CONTROL_NOT_SUPPORTED` (`0xFF100009`) become `NV_ERR_GENERIC`; anything below is
+/// an `NV_STATUS`.
+pub fn rpc_result_status(rpc_result: u32) -> NvStatus {
+    const VMIOP_BASE: u32 = 0xFF00_0000;
+    const RPC_API_CONTROL_NOT_SUPPORTED: u32 = 0xFF10_0009;
+    if rpc_result < VMIOP_BASE || rpc_result == RPC_API_CONTROL_NOT_SUPPORTED {
+        NvStatus(rpc_result)
+    } else {
+        NV_ERR_GENERIC
+    }
+}
+
+/// The init RPCs after `GSP_INIT_DONE` for a physical GPU (`kgspInitRm`, 580 and 595):
+/// - `SET_GUEST_SYSTEM_INFO` (`RmRpcSetGuestSystemInfo`): the release's VGX version and driver
+///   strings. If GSP-RM answers with a private error and a different VGX version that is at
+///   least `NV_VGPU_GRIDSW_VERSION_MIN_SUPPORTED_INTERNAL`, the reply buffer is sent back as is,
+///   as NVIDIA does. NVIDIA would then switch its RPC encoders to the negotiated version
+///   (`rpcSetIpVersion`); nvdriver only has the release's encoders, so a negotiated version
+///   other than the release's is refused with `NOT_SUPPORTED`.
+/// - `SET_GUEST_SYSTEM_INFO_EXT` is vGPU-only (`GPU_GET_VGPU_RPC` is NULL on a physical GPU)
+///   and is not sent.
+/// - `GET_GSP_STATIC_INFO` (`rpcGetGspStaticInfo_v14_00`): a full-size `GspStaticConfigInfo`
+///   request and reply. Its internal RM handles are returned.
+///
+/// Not reproduced: the three `LOG` RPCs NVIDIA sends when the host VGX version is too old.
+///
+/// `tx` and `rx` are staging buffers of at least `GSP_STATIC_INFO_BYTES_580` bytes.
+pub fn complete_gsp_boot<H: MsgqHost>(
+    channel: &mut GspRpcChannel,
+    host: &mut H,
+    scratch: &mut [u8],
+    tx: &mut [u8],
+    rx: &mut [u8],
+) -> Result<GspStaticInfoHandles, NvStatus> {
+    let info = GuestDriverInfo::for_abi(channel.abi).ok_or(NvStatus::NOT_SUPPORTED)?;
+    let n = info
+        .encode_system_info(info.vgx, tx)
+        .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+    if rx.len() < n {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let (hdr, got) =
+        channel.call_full(host, scratch, func::SET_GUEST_SYSTEM_INFO, &tx[..n], rx, n)?;
+    let mut status = rpc_result_status(hdr.rpc_result);
+    // The version GSP-RM settled on: the reply's, which echoes the request's on success.
+    let mut negotiated = info.vgx;
+    if got >= 8 {
+        negotiated = (rd_u32(rx, 0), rd_u32(rx, 4));
+    }
+    if status == NvStatus::OK && hdr.rpc_result_private != 0 {
+        status = NvStatus(hdr.rpc_result_private);
+        if got >= 8
+            && negotiated != info.vgx
+            && rpc_version_from_vgx(negotiated.0, negotiated.1)
+                >= rpc_version_from_vgx(VGX_MIN_SUPPORTED.0, VGX_MIN_SUPPORTED.1)
+        {
+            // "Retrying with the VGX version requested by the host": the same message buffer,
+            // now holding the reply, goes out again.
+            // Its length is the reply's (the header now holds the reply's `length`); bytes the
+            // reply did not cover keep the request's contents, as in NVIDIA's shared buffer.
+            copy_bytes(&mut tx[..got], &rx[..got]);
+            let (hdr, got2) = channel.call_full(
+                host,
+                scratch,
+                func::SET_GUEST_SYSTEM_INFO,
+                &tx[..got],
+                rx,
+                n,
+            )?;
+            // Only the retry's transport status counts; the private result is not rechecked.
+            status = rpc_result_status(hdr.rpc_result);
+            if got2 >= 8 {
+                negotiated = (rd_u32(rx, 0), rd_u32(rx, 4));
+            }
+        }
+    }
+    if status != NvStatus::OK {
+        return Err(status);
+    }
+    if negotiated != info.vgx {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+
+    let len = match channel.abi {
+        GspAbiVersion::R595 => GSP_STATIC_INFO_BYTES_595,
+        _ => GSP_STATIC_INFO_BYTES_580,
+    };
+    if tx.len() < len || rx.len() < len {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    for b in tx[..len].iter_mut() {
+        *b = core::hint::black_box(0);
+    }
+    let (hdr, got) = channel.call_full(
+        host,
+        scratch,
+        func::GET_GSP_STATIC_INFO,
+        &tx[..len],
+        rx,
+        len,
+    )?;
+    let status = rpc_result_status(hdr.rpc_result);
+    if status != NvStatus::OK {
+        return Err(status);
+    }
+    if got < len {
+        return Err(NV_ERR_INVALID_DATA);
+    }
+    GspStaticInfoHandles::decode_for(channel.abi, &rx[..len]).map_err(|_| NV_ERR_INVALID_DATA)
+}
+
+fn rd_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
 /// Boots GSP-RM over the shared-memory queues. The caller has already:
@@ -828,6 +977,199 @@ mod tests {
             .unwrap();
         assert_eq!((st, n), (NvStatus(0x1f), 8));
         assert_eq!(&out[..8], &[0xab; 8]);
+    }
+
+    fn reply(gsp: &mut Gsp, mem: &mut Vec<u8>, rpc: RpcHeader, res: (u32, u32), payload: &[u8]) {
+        let mut s = vec![0u8; GSP_MSGQ_SCRATCH_BYTES];
+        let mut hdr = RpcHeader::request(rpc.function, payload.len() as u32, rpc.sequence, 0);
+        hdr.rpc_result = res.0;
+        hdr.rpc_result_private = res.1;
+        gsp.q.send(&mut Buf(mem), &mut s, &hdr, payload).unwrap();
+    }
+
+    fn static_info_595() -> Vec<u8> {
+        use crate::gpu::gsp_rpc::{
+            GSP_STATIC_INFO_H_INTERNAL_CLIENT_595, GSP_STATIC_INFO_H_INTERNAL_DEVICE_595,
+            GSP_STATIC_INFO_H_INTERNAL_SUBDEVICE_595,
+        };
+        let mut out = vec![0u8; GSP_STATIC_INFO_BYTES_595];
+        out[GSP_STATIC_INFO_H_INTERNAL_CLIENT_595..][..4]
+            .copy_from_slice(&0xc1d0_0001u32.to_le_bytes());
+        out[GSP_STATIC_INFO_H_INTERNAL_DEVICE_595..][..4]
+            .copy_from_slice(&0xde00_0002u32.to_le_bytes());
+        out[GSP_STATIC_INFO_H_INTERNAL_SUBDEVICE_595..][..4]
+            .copy_from_slice(&0x5d00_0003u32.to_le_bytes());
+        out
+    }
+
+    /// GSP-RM's side of a physical GPU's post-INIT_DONE RPCs: echoes the guest info, answers
+    /// the static info with handles at the release's offsets. No vGPU-only `_EXT` is expected.
+    fn init_rm_responder(gsp: &mut Gsp, mem: &mut Vec<u8>, rpc: RpcHeader, payload: &[u8]) {
+        match rpc.function {
+            func::SET_GUEST_SYSTEM_INFO => {
+                assert_eq!(payload.len(), 0x318);
+                assert_eq!((rd_u32(payload, 0), rd_u32(payload, 4)), (0x2d, 0x03));
+                reply(gsp, mem, rpc, (0, 0), payload);
+            }
+            func::GET_GSP_STATIC_INFO => {
+                assert_eq!(payload.len(), GSP_STATIC_INFO_BYTES_595);
+                assert!(payload.iter().all(|&b| b == 0));
+                reply(gsp, mem, rpc, (0, 0), &static_info_595());
+            }
+            f => panic!("unexpected RPC {f:#x}"),
+        }
+    }
+
+    fn booted(abi: GspAbiVersion) -> (Host, GspRpcChannel, Vec<u8>) {
+        let (mut host, layout, mut ch) = setup(abi);
+        host.gsp_boot(&layout, &[]);
+        ch.queue.link_status_queue(&mut host).unwrap();
+        (host, ch, vec![0u8; GSP_MSGQ_SCRATCH_BYTES])
+    }
+
+    fn run(
+        host: &mut Host,
+        ch: &mut GspRpcChannel,
+        scratch: &mut [u8],
+    ) -> Result<GspStaticInfoHandles, NvStatus> {
+        let (mut tx, mut rx) = (vec![0u8; 0x800], vec![0u8; 0x800]);
+        complete_gsp_boot(ch, host, scratch, &mut tx, &mut rx)
+    }
+
+    /// Physical GPU: SET_GUEST_SYSTEM_INFO, then GET_GSP_STATIC_INFO, whose internal handles are
+    /// returned. Both are synchronous RPCs with consecutive header sequences.
+    #[test]
+    fn boot_completion_sends_guest_info_then_reads_static_info() {
+        let (mut host, mut ch, mut scratch) = booted(GspAbiVersion::R595);
+        host.responder = Some(init_rm_responder);
+        let handles = run(&mut host, &mut ch, &mut scratch).unwrap();
+        assert_eq!(
+            handles,
+            GspStaticInfoHandles {
+                h_internal_client: 0xc1d0_0001,
+                h_internal_device: 0xde00_0002,
+                h_internal_subdevice: 0x5d00_0003,
+            }
+        );
+        let f: Vec<u32> = host.gsp.seen.iter().map(|&(f, _)| f).collect();
+        assert_eq!(f, [func::SET_GUEST_SYSTEM_INFO, func::GET_GSP_STATIC_INFO]);
+        let seqs: Vec<u32> = host.gsp.seen.iter().map(|&(_, s)| s).collect();
+        assert_eq!(seqs[1], seqs[0] + 1);
+    }
+
+    /// GSP-RM asks for another supported VGX version: the reply buffer goes back unchanged, as
+    /// NVIDIA does, but the session is refused because only the release's encoders exist.
+    #[test]
+    fn boot_completion_resends_the_reply_and_refuses_another_vgx() {
+        let (mut host, mut ch, mut scratch) = booted(GspAbiVersion::R595);
+        host.responder = Some(|gsp, mem, rpc, payload| {
+            assert_eq!(rpc.function, func::SET_GUEST_SYSTEM_INFO);
+            if gsp.seen.len() == 1 {
+                let mut out = payload.to_vec();
+                out[0..4].copy_from_slice(&0x2du32.to_le_bytes());
+                out[4..8].copy_from_slice(&0x01u32.to_le_bytes());
+                out[0x300] = 0x77; // host-written byte that must come back
+                reply(gsp, mem, rpc, (0, 0x56), &out);
+            } else {
+                assert_eq!((rd_u32(payload, 0), rd_u32(payload, 4)), (0x2d, 0x01));
+                assert_eq!(payload[0x300], 0x77);
+                reply(gsp, mem, rpc, (0, 0), payload);
+            }
+        });
+        assert_eq!(
+            run(&mut host, &mut ch, &mut scratch),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(host.gsp.seen.len(), 2);
+    }
+
+    /// A private error with a VGX version below the minimum is not retried.
+    #[test]
+    fn boot_completion_rejects_an_unsupported_host_vgx() {
+        let (mut host, mut ch, mut scratch) = booted(GspAbiVersion::R595);
+        host.responder = Some(|gsp, mem, rpc, payload| {
+            let mut out = payload.to_vec();
+            out[0..4].copy_from_slice(&0x24u32.to_le_bytes());
+            reply(gsp, mem, rpc, (0, 0x56), &out);
+        });
+        assert_eq!(run(&mut host, &mut ch, &mut scratch), Err(NvStatus(0x56)));
+        assert_eq!(host.gsp.seen.len(), 1);
+    }
+
+    /// A failing GET_GSP_STATIC_INFO is reported (VMIOP results as NV_ERR_GENERIC), and so is
+    /// a short reply.
+    #[test]
+    fn boot_completion_reports_static_info_failures() {
+        for (result, want) in [(0x1fu32, NvStatus(0x1f)), (0xFF00_0003, NvStatus(0xffff))] {
+            let (mut host, mut ch, mut scratch) = booted(GspAbiVersion::R595);
+            host.responder = Some(if result == 0x1f {
+                |gsp: &mut Gsp, mem: &mut Vec<u8>, rpc: RpcHeader, payload: &[u8]| {
+                    let res = if rpc.function == func::GET_GSP_STATIC_INFO {
+                        0x1f
+                    } else {
+                        0
+                    };
+                    reply(gsp, mem, rpc, (res, 0), payload);
+                }
+            } else {
+                |gsp: &mut Gsp, mem: &mut Vec<u8>, rpc: RpcHeader, payload: &[u8]| {
+                    let res = if rpc.function == func::GET_GSP_STATIC_INFO {
+                        0xFF00_0003
+                    } else {
+                        0
+                    };
+                    reply(gsp, mem, rpc, (res, 0), payload);
+                }
+            });
+            assert_eq!(run(&mut host, &mut ch, &mut scratch), Err(want));
+        }
+        let (mut host, mut ch, mut scratch) = booted(GspAbiVersion::R595);
+        host.responder = Some(|gsp, mem, rpc, payload| {
+            let n = if rpc.function == func::GET_GSP_STATIC_INFO {
+                0x100
+            } else {
+                payload.len()
+            };
+            reply(gsp, mem, rpc, (0, 0), &vec![0u8; n]);
+        });
+        // The zeroed guest-info echo also changes the VGX version, which is refused first.
+        assert_eq!(
+            run(&mut host, &mut ch, &mut scratch),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        let (mut host, mut ch, mut scratch) = booted(GspAbiVersion::R595);
+        host.responder = Some(|gsp, mem, rpc, payload| {
+            if rpc.function == func::GET_GSP_STATIC_INFO {
+                reply(gsp, mem, rpc, (0, 0), &[0u8; 0x100]);
+            } else {
+                reply(gsp, mem, rpc, (0, 0), payload);
+            }
+        });
+        assert_eq!(
+            run(&mut host, &mut ch, &mut scratch),
+            Err(NV_ERR_INVALID_DATA)
+        );
+    }
+
+    #[test]
+    fn rpc_results_map_like_issue_rpc_and_wait() {
+        assert_eq!(rpc_result_status(0), NvStatus::OK);
+        assert_eq!(rpc_result_status(0x56), NvStatus(0x56));
+        assert_eq!(rpc_result_status(0xFF00_0000), NvStatus(0xffff));
+        assert_eq!(rpc_result_status(0xFF00_000A), NvStatus(0xffff));
+        assert_eq!(rpc_result_status(0xFF10_0009), NvStatus(0xFF10_0009));
+    }
+
+    /// R620 (MCTP) has no guest info encoding here.
+    #[test]
+    fn boot_completion_needs_a_msgq_abi() {
+        let (mut host, mut ch, mut scratch) = booted(GspAbiVersion::R595);
+        ch.abi = GspAbiVersion::R620;
+        assert_eq!(
+            run(&mut host, &mut ch, &mut scratch),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert!(host.gsp.seen.is_empty());
     }
 
     /// A record whose RPC header does not decode is still released, so the next message is
