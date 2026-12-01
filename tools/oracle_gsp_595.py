@@ -41,7 +41,10 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RUST_GSP_RPC = os.path.join(HERE, "..", "src", "nvidia", "src", "gpu", "gsp_rpc.rs")
+RUST_GPU_DIR = os.path.join(HERE, "..", "src", "nvidia", "src", "gpu")
+RUST_GSP_RPC = os.path.join(RUST_GPU_DIR, "gsp_rpc.rs")
+# Files whose `pub const NAME: usize = ...;` constants RUST_LAYOUT_CHECKS may name.
+RUST_CONST_FILES = ("gsp_rpc.rs", "gsp_msgq.rs", "gsp_libos.rs")
 
 TAGS = ("580.178.04", "595.99.02")
 
@@ -55,6 +58,9 @@ STRUCTS = (
     "NVOS46_PARAMETERS",
     "NVOS46_PARAMETERS_v03_00",
     "NVOS46_PARAMETERS_v2C_05",
+    "LibosMemoryRegionInitArgument",
+    "msgqTxHeader",
+    "msgqRxHeader",
 )
 # Structures that exist only in some releases (skipped, not an error, where absent).
 OPTIONAL_STRUCTS = ("NVOS46_PARAMETERS_v2C_05",)
@@ -75,6 +81,8 @@ INCLUDE_LINES = (
     "#undef RPC_MESSAGE_GENERIC_UNION",
     '#include "gpu/gsp/message_queue.h"',
     '#include "gpu/gsp/message_queue_priv.h"',
+    '#include "msgq/msgq_priv.h"',
+    '#include "libos_init_args.h"',
 )
 
 # (gsp_rpc.rs constant, release tag, measured key). Tags are matched by prefix: "580"/"595".
@@ -110,6 +118,14 @@ RUST_LAYOUT_CHECKS = (
     ("NVOS46_DMA_OFFSET", "595", "NVOS46_PARAMETERS.dmaOffset"),
     ("NVOS46_STATUS", "580", "NVOS46_PARAMETERS.status"),
     ("NVOS46_STATUS", "595", "NVOS46_PARAMETERS.status"),
+    ("LIBOS_INIT_ARG_BYTES", "580", "sizeof.LibosMemoryRegionInitArgument"),
+    ("LIBOS_INIT_ARG_BYTES", "595", "sizeof.LibosMemoryRegionInitArgument"),
+    ("LIBOS_INIT_ARG_KIND", "595", "LibosMemoryRegionInitArgument.kind"),
+    ("LIBOS_INIT_ARG_LOC", "595", "LibosMemoryRegionInitArgument.loc"),
+    ("MSGQ_TX_HEADER_BYTES", "580", "sizeof.msgqTxHeader"),
+    ("MSGQ_TX_HEADER_BYTES", "595", "sizeof.msgqTxHeader"),
+    ("MSGQ_TX_WRITE_PTR_OFFSET", "595", "msgqTxHeader.writePtr"),
+    ("MSGQ_RX_HEADER_BYTES", "595", "sizeof.msgqRxHeader"),
 )
 
 # VGX (vGPU/RPC) version each release negotiates (`vgpu_version.h`); it selects the RPC
@@ -175,11 +191,12 @@ ATTRIBUTE = re.compile(r"__attribute__\s*\(\((?:[^()]|\([^()]*\))*\)\)")
 
 
 def rust_const(name):
-    src = open(RUST_GSP_RPC, encoding="utf-8").read()
-    m = re.search(r"pub const " + name + r":\s*usize\s*=\s*(0x[0-9a-fA-F_]+|\d+)\s*;", src)
-    if not m:
-        sys.exit(f"{name} not found in {RUST_GSP_RPC}")
-    return int(m.group(1).replace("_", ""), 0)
+    for f in RUST_CONST_FILES:
+        src = open(os.path.join(RUST_GPU_DIR, f), encoding="utf-8").read()
+        m = re.search(r"pub const " + name + r":\s*usize\s*=\s*(0x[0-9a-fA-F_]+|\d+)\s*;", src)
+        if m:
+            return int(m.group(1).replace("_", ""), 0)
+    sys.exit(f"{name} not found in {', '.join(RUST_CONST_FILES)}")
 
 
 def checkout_version(checkout):
@@ -387,7 +404,8 @@ def include_dirs(root):
             if any(f.endswith(".h") for f in files) and not re.search(r"/os/|tegra|uproc", d):
                 dirs.add(d)
     first = [os.path.join(root, p) for p in
-             ("nvidia/inc/libraries", "nvidia/inc/kernel", "nvidia/inc", "common/shared/msgq/inc")]
+             ("nvidia/inc/libraries", "nvidia/inc/kernel", "nvidia/inc", "common/shared/msgq/inc",
+              "common/uproc/os/common/include")]
     return first + sorted(dirs)
 
 
@@ -508,7 +526,7 @@ def main():
     for const, short, key in RUST_LAYOUT_CHECKS:
         tag = next(t for t in TAGS if t.startswith(short))
         rust, c_val = rust_const(const), res[tag][key]
-        checks[f"{tag} {key}={c_val:#x} == gsp_rpc.rs {const}={rust:#x}"] = c_val == rust
+        checks[f"{tag} {key}={c_val:#x} == Rust {const}={rust:#x}"] = c_val == rust
 
     if "--golden-manifest" in sys.argv:
         for tag in TAGS:
