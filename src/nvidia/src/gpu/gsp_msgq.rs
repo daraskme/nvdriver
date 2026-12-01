@@ -66,13 +66,13 @@ pub trait QueueMemory {
     fn read(&mut self, offset: usize, out: &mut [u8]) -> Result<(), NvStatus>;
     fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), NvStatus>;
 
-    fn read32(&mut self, offset: usize) -> Result<u32, NvStatus> {
+    fn read_u32(&mut self, offset: usize) -> Result<u32, NvStatus> {
         let mut b = [0u8; 4];
         self.read(offset, &mut b)?;
         Ok(u32::from_le_bytes(b))
     }
 
-    fn write32(&mut self, offset: usize, value: u32) -> Result<(), NvStatus> {
+    fn write_u32(&mut self, offset: usize, value: u32) -> Result<(), NvStatus> {
         self.write(offset, &value.to_le_bytes())
     }
 }
@@ -413,7 +413,7 @@ impl MsgqEndpoint {
         }
         self.rx_read_ptr = 0;
         let out = self.read_outgoing.ok_or(-12)?;
-        mem.write32(out, self.rx_read_ptr).map_err(|_| -12)?;
+        mem.write_u32(out, self.rx_read_ptr).map_err(|_| -12)?;
         Ok(())
     }
 
@@ -425,7 +425,7 @@ impl MsgqEndpoint {
         let Some(ri) = self.read_incoming else {
             return 0;
         };
-        let Ok(rp) = mem.read32(ri) else {
+        let Ok(rp) = mem.read_u32(ri) else {
             return 0;
         };
         self.tx_read_ptr = rp;
@@ -469,7 +469,7 @@ impl MsgqEndpoint {
             wp -= self.tx.msg_count;
         }
         let out = self.write_outgoing.ok_or(-2)?;
-        if mem.write32(out, wp).is_err() {
+        if mem.write_u32(out, wp).is_err() {
             return Err(-2);
         }
         self.tx.write_ptr = wp;
@@ -485,7 +485,7 @@ impl MsgqEndpoint {
         let Some(wi) = self.write_incoming else {
             return 0;
         };
-        let Ok(wp) = mem.read32(wi) else {
+        let Ok(wp) = mem.read_u32(wi) else {
             return 0;
         };
         self.rx.write_ptr = wp;
@@ -528,7 +528,7 @@ impl MsgqEndpoint {
             rp -= self.rx.msg_count;
         }
         let out = self.read_outgoing.ok_or(-2)?;
-        if mem.write32(out, rp).is_err() {
+        if mem.write_u32(out, rp).is_err() {
             return Err(-2);
         }
         self.rx_read_ptr = rp;

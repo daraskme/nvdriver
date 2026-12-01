@@ -78,6 +78,7 @@ pub mod gsp_image;
 pub mod gsp_libos;
 pub mod gsp_live;
 pub mod gsp_msgq;
+pub mod gsp_msgq_rpc;
 pub mod gsp_rpc;
 pub mod gsp_sequencer;
 pub mod gsp_transport;

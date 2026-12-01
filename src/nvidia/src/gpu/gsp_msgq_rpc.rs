@@ -1,0 +1,735 @@
+//! GSP-RM RPC and boot over the shared-memory `msgq` queues ([`super::gsp_msgq`]) with the
+//! legacy `GSP_MSG_QUEUE_ELEMENT` framing (R580, R595).
+//!
+//! Follows NVIDIA's CPU-RM (580.178.04 / 595.99.02):
+//! - `_kgspRpcSendMessage`: a synchronous RPC's header carries `pRpc->sequence++`, an
+//!   asynchronous one carries `0`; after `GspMsgQueueSendCommand` the doorbell
+//!   `NV_PGSP_QUEUE_HEAD(queueIdx)` is written with `0`.
+//! - `_issueRpcLarge`: a message larger than `maxRpcSize` (`queueElementSizeMax -
+//!   queueElementHdrSize`) is split into `CONTINUATION_RECORD`s, each with its own sequence;
+//!   the reply is awaited on the first sequence.
+//! - Events that arrive while waiting are handled in line (`rpcRecvPoll` /
+//!   `_kgspProcessRpcEvent`), per [`classify_gsp_event`].
+//! - Boot (Turing/GA100 order): queue the initial async RPCs, program the libos argument
+//!   address, start GSP, link the status queue once GSP has created it (`GspStatusQueueInit`),
+//!   then wait for `GSP_INIT_DONE` (RPC sequence 0).
+use super::gsp_boot::{bootstrap_riscv_os_early, GspBootstrapClass, GspRiscvBootstrapArgs};
+use super::gsp_msgq::{GspMsgQueue, QueueMemory, GSP_QUEUE_ELEMENT_SIZE_MAX, NV_ERR_BUSY_RETRY};
+use super::gsp_rpc::{
+    event, ContinuationAssembler, ContinuationSplitter, GspAbiVersion, GspPostNocatRecord,
+    RpcHeader, MSG_ELEM_HEADER_BYTES, NV_PGSP_QUEUE_HEAD_0, RPC_HEADER_BYTES,
+};
+use super::gsp_sequencer::SequencerHost;
+use super::gsp_transport::{
+    classify_gsp_event, dispatch_sequencer_event, GspBootConfig, GspBootPlan, GspEventAction,
+    GspEventStats, InitDoneSummary, NV_ERR_RESET_REQUIRED,
+};
+use nv_rs_abi::NvStatus;
+
+/// `pRpc->maxRpcSize`: the largest RPC (header + payload) one queue message carries.
+pub const GSP_MSGQ_MAX_RPC_BYTES: usize = GSP_QUEUE_ELEMENT_SIZE_MAX - MSG_ELEM_HEADER_BYTES;
+/// Scratch needed to stage one message (up to 16 elements).
+pub const GSP_MSGQ_SCRATCH_BYTES: usize = GSP_QUEUE_ELEMENT_SIZE_MAX;
+/// Payload offset of a received message in the scratch buffer.
+pub const GSP_MSGQ_PAYLOAD_OFFSET: usize = MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES;
+/// `NV_ERR_TIMEOUT`.
+pub const NV_ERR_TIMEOUT: NvStatus = NvStatus(0x65);
+
+/// Polls of 10 us while the command queue is full (`GspMsgQueueSendCommand` waits 1 s).
+const SEND_BUSY_POLLS: u32 = 100_000;
+
+/// Everything a host needs for the msgq transport: BAR0 registers, sequencer callbacks and
+/// the shared queue buffer.
+pub trait MsgqHost: SequencerHost + QueueMemory {}
+impl<T: SequencerHost + QueueMemory> MsgqHost for T {}
+
+/// CPU-RM's RPC state for one GPU (`OBJRPC` + its `MESSAGE_QUEUE_INFO`).
+#[derive(Clone, Copy, Debug)]
+pub struct GspRpcChannel {
+    pub queue: GspMsgQueue,
+    pub abi: GspAbiVersion,
+    /// `pRpc->sequence`: the next synchronous RPC's header sequence.
+    pub rpc_sequence: u32,
+    pub stats: GspEventStats,
+    /// Set by a fatal event; every later RPC fails with `NV_ERR_RESET_REQUIRED`.
+    pub fatal: bool,
+    pub max_poll_iters: u32,
+}
+
+impl GspRpcChannel {
+    /// Only the legacy framing runs over this transport.
+    pub const fn new(
+        queue: GspMsgQueue,
+        abi: GspAbiVersion,
+        max_poll_iters: u32,
+    ) -> Result<Self, NvStatus> {
+        if abi.uses_mctp() {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        Ok(Self {
+            queue,
+            abi,
+            rpc_sequence: 0,
+            stats: GspEventStats {
+                sequencer_cmds_executed: 0,
+                nocat_records_seen: 0,
+                last_nocat: None,
+            },
+            fatal: false,
+            max_poll_iters,
+        })
+    }
+
+    /// `_kgspRpcSendMessage`: one queue message, then the doorbell.
+    fn send_message<H: MsgqHost>(
+        &mut self,
+        host: &mut H,
+        scratch: &mut [u8],
+        hdr: &RpcHeader,
+        payload: &[u8],
+    ) -> Result<(), NvStatus> {
+        if self.fatal {
+            return Err(NV_ERR_RESET_REQUIRED);
+        }
+        let mut polls = 0u32;
+        loop {
+            match self.queue.send(host, scratch, hdr, payload) {
+                Ok(_) => break,
+                Err(s) if s == NV_ERR_BUSY_RETRY && polls < SEND_BUSY_POLLS => {
+                    polls += 1;
+                    host.delay_us(10);
+                }
+                Err(s) => return Err(s),
+            }
+        }
+        host.write32(NV_PGSP_QUEUE_HEAD_0, 0)
+    }
+
+    /// Sends `function` + `payload` without waiting for a reply (`_issueRpcAsync`, header
+    /// sequence 0). A payload that does not fit one message goes out as
+    /// `_issueRpcLarge(bWait = false)`, which numbers its records.
+    pub fn send_async<H: MsgqHost>(
+        &mut self,
+        host: &mut H,
+        scratch: &mut [u8],
+        function: u32,
+        payload: &[u8],
+    ) -> Result<(), NvStatus> {
+        if RPC_HEADER_BYTES + payload.len() <= GSP_MSGQ_MAX_RPC_BYTES {
+            let hdr = RpcHeader::request(function, payload.len() as u32, 0, 0);
+            return self.send_message(host, scratch, &hdr, payload);
+        }
+        self.send_large(host, scratch, function, payload)
+            .map(|_| ())
+    }
+
+    /// `_issueRpcLarge`: sends the primary message and any `CONTINUATION_RECORD`s, each with
+    /// the next `pRpc->sequence`. Returns the first sequence (the one the reply carries).
+    pub fn send_large<H: MsgqHost>(
+        &mut self,
+        host: &mut H,
+        scratch: &mut [u8],
+        function: u32,
+        payload: &[u8],
+    ) -> Result<u32, NvStatus> {
+        let first = self.rpc_sequence;
+        let mut splitter =
+            ContinuationSplitter::new(function, payload, first, 0, GSP_MSGQ_MAX_RPC_BYTES)
+                .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        while let Some((hdr, chunk)) = splitter.next_chunk() {
+            self.send_message(host, scratch, &hdr, chunk)?;
+            self.rpc_sequence = self.rpc_sequence.wrapping_add(1);
+        }
+        Ok(first)
+    }
+
+    /// `GspMsgQueueReceiveStatus`: the next message, with its payload at
+    /// [`GSP_MSGQ_PAYLOAD_OFFSET`] in `scratch`.
+    pub fn receive<H: MsgqHost>(
+        &mut self,
+        host: &mut H,
+        scratch: &mut [u8],
+    ) -> Result<Option<(RpcHeader, usize)>, NvStatus> {
+        Ok(self
+            .queue
+            .receive(host, scratch)?
+            .map(|m| (m.rpc, m.payload_len)))
+    }
+
+    /// Handles one inbound event per [`classify_gsp_event`].
+    fn handle_event<H: MsgqHost>(
+        &mut self,
+        host: &mut H,
+        rpc: &RpcHeader,
+        payload: &[u8],
+    ) -> Result<(), NvStatus> {
+        match classify_gsp_event(self.abi, rpc.function) {
+            GspEventAction::RunSequencer => {
+                let ran = dispatch_sequencer_event(host, rpc, payload)?;
+                self.stats.sequencer_cmds_executed =
+                    self.stats.sequencer_cmds_executed.saturating_add(ran);
+            }
+            GspEventAction::NocatRecord => {
+                if let Ok(rec) = GspPostNocatRecord::decode(payload) {
+                    self.stats.last_nocat = Some(rec);
+                }
+                self.stats.nocat_records_seen = self.stats.nocat_records_seen.saturating_add(1);
+            }
+            GspEventAction::Fatal(status) => {
+                self.fatal = true;
+                return Err(status);
+            }
+            GspEventAction::InitDone | GspEventAction::Ignore => {}
+        }
+        Ok(())
+    }
+
+    /// Processes every message already waiting (events in line, stale replies dropped), so a
+    /// fatal event that arrived while idle stops the next RPC before it is sent.
+    pub fn drain_events<H: MsgqHost>(
+        &mut self,
+        host: &mut H,
+        scratch: &mut [u8],
+    ) -> Result<(), NvStatus> {
+        while let Some((rpc, plen)) = self.receive(host, scratch)? {
+            if rpc.function >= event::FIRST_EVENT {
+                let p = GSP_MSGQ_PAYLOAD_OFFSET;
+                self.handle_event(host, &rpc, &scratch[p..p + plen])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `_issueRpcAndWait` / `_issueRpcLarge(bWait = true)`: sends `function` + `tx_payload` and
+    /// reassembles the reply (primary + `CONTINUATION_RECORD`s from the first sequence) into
+    /// `rx_out`, handling events that arrive meanwhile. Returns the reply's `rpc_result` and the
+    /// number of payload bytes received.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call<H: MsgqHost>(
+        &mut self,
+        host: &mut H,
+        scratch: &mut [u8],
+        function: u32,
+        tx_payload: &[u8],
+        rx_out: &mut [u8],
+        expected_rx_len: usize,
+    ) -> Result<(NvStatus, usize), NvStatus> {
+        if self.fatal {
+            return Err(NV_ERR_RESET_REQUIRED);
+        }
+        self.drain_events(host, scratch)?;
+        let first = self.send_large(host, scratch, function, tx_payload)?;
+        let cap = expected_rx_len.min(rx_out.len());
+        let mut asm = ContinuationAssembler::new(function, first, cap);
+        for _ in 0..self.max_poll_iters.max(1) {
+            match self.receive(host, scratch)? {
+                Some((rpc, plen)) => {
+                    let p = GSP_MSGQ_PAYLOAD_OFFSET;
+                    if rpc.function >= event::FIRST_EVENT {
+                        self.handle_event(host, &rpc, &scratch[p..p + plen])?;
+                        continue;
+                    }
+                    if asm
+                        .push(&rpc, &scratch[p..p + plen], rx_out)
+                        .map_err(|_| NvStatus(0x25))?
+                    {
+                        return Ok((asm.primary_status(), asm.received_bytes()));
+                    }
+                }
+                None => host.delay_us(10),
+            }
+        }
+        Err(NV_ERR_TIMEOUT)
+    }
+
+    /// `kgspWaitForRmInitDone`: waits for `GSP_INIT_DONE` with RPC sequence 0
+    /// (`rpcRecvPoll(INIT_DONE, 0)` in 580 and 595), handling boot events. For R595 the
+    /// payload's `bIsD3Hot` is reported.
+    pub fn wait_init_done<H: MsgqHost>(
+        &mut self,
+        host: &mut H,
+        scratch: &mut [u8],
+    ) -> Result<InitDoneSummary, NvStatus> {
+        for _ in 0..self.max_poll_iters.max(1) {
+            let Some((rpc, plen)) = self.receive(host, scratch)? else {
+                host.delay_us(10);
+                continue;
+            };
+            let p = GSP_MSGQ_PAYLOAD_OFFSET;
+            if rpc.function == event::GSP_INIT_DONE {
+                if rpc.sequence != 0 {
+                    continue;
+                }
+                if rpc.rpc_result != 0 {
+                    return Err(NvStatus(rpc.rpc_result));
+                }
+                let d3_hot = if self.abi == GspAbiVersion::R595 {
+                    if plen < 1 {
+                        return Err(NvStatus::INVALID_ARGUMENT);
+                    }
+                    Some(scratch[p] != 0)
+                } else {
+                    None
+                };
+                return Ok(InitDoneSummary {
+                    sequencer_cmds_executed: self.stats.sequencer_cmds_executed,
+                    nocat_records_seen: self.stats.nocat_records_seen,
+                    last_nocat: self.stats.last_nocat,
+                    d3_hot,
+                });
+            }
+            if rpc.function >= event::FIRST_EVENT {
+                self.handle_event(host, &rpc, &scratch[p..p + plen])?;
+            }
+        }
+        Err(NV_ERR_TIMEOUT)
+    }
+}
+
+/// Result of [`execute_gsp_boot_msgq`].
+#[derive(Clone, Copy, Debug)]
+pub struct GspMsgqBootOutcome {
+    pub plan: GspBootPlan,
+    pub init_done: InitDoneSummary,
+}
+
+/// Boots GSP-RM over the shared-memory queues. The caller has already:
+/// - initialised `channel.queue` on the shared buffer ([`GspMsgQueue::init`]);
+/// - written the libos boot arguments, whose `RMARGS` → `GSP_ARGUMENTS_CACHED` carries the
+///   queue location ([`super::gsp_libos::GspBootArgsLayout::write`]), at `libos_args_pa`.
+///
+/// Sends `GSP_SET_SYSTEM_INFO` and `SET_REGISTRY` asynchronously before GSP starts (NVIDIA
+/// "stuffs them into the message queue before the GSP is booted"), starts GSP with the libos
+/// argument address in `NV_PGSP_FALCON_MAILBOX0/1`, links the status queue once GSP has
+/// created it, and waits for `GSP_INIT_DONE`.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_gsp_boot_msgq<H: MsgqHost>(
+    host: &mut H,
+    plan: GspBootPlan,
+    cfg: &GspBootConfig,
+    libos_args_pa: u64,
+    channel: &mut GspRpcChannel,
+    scratch: &mut [u8],
+    system_info: &[u8],
+    registry: &[u8],
+) -> Result<GspMsgqBootOutcome, NvStatus> {
+    if plan.abi != channel.abi || plan.abi.uses_mctp() {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    if scratch.len() < GSP_MSGQ_SCRATCH_BYTES {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    channel.send_async(
+        host,
+        scratch,
+        super::gsp_rpc::func::GSP_SET_SYSTEM_INFO,
+        system_info,
+    )?;
+    channel.send_async(host, scratch, super::gsp_rpc::func::SET_REGISTRY, registry)?;
+
+    let class = GspBootstrapClass::from_fw_family(plan.fw_family).ok_or(NvStatus::NOT_SUPPORTED)?;
+    let bootloader = super::gsp_ucode::bootloader_for(plan.fw_family);
+    bootstrap_riscv_os_early(
+        host,
+        &GspRiscvBootstrapArgs {
+            class,
+            wpr_meta_dma: cfg.wpr_meta_dma,
+            libos_args_dma: libos_args_pa,
+            bootloader_dma: cfg.bootloader_dma,
+            bootloader_code_offset: bootloader.map_or(0, |u| u.code_offset),
+            bootloader_data_offset: bootloader.map_or(0, |u| u.data_offset),
+            bootloader_manifest_offset: bootloader.map_or(0, |u| u.manifest_offset),
+            os_version: 0,
+            cc_scratch_val: 0,
+        },
+    )?;
+
+    // GspStatusQueueInit: GSP creates its TX (status) queue during init; retry the link.
+    let mut linked = false;
+    for _ in 0..cfg.max_poll_iters.max(1) {
+        if channel.queue.link_status_queue(host).is_ok() {
+            linked = true;
+            break;
+        }
+        host.delay_us(10);
+    }
+    if !linked {
+        return Err(NV_ERR_TIMEOUT);
+    }
+    let init_done = channel.wait_init_done(host, scratch)?;
+    Ok(GspMsgqBootOutcome { plan, init_done })
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use crate::gpu::chip_arch::profile_for;
+    use crate::gpu::gsp_boot::{GspFirmwareChipFamily, GspRadix3Layout};
+    use crate::gpu::gsp_msgq::{
+        GspQueueLayout, MsgqEndpoint, GSP_QUEUE_ELEMENT_ALIGN, GSP_QUEUE_HEADER_ALIGN,
+        MSGQ_FLAGS_SWAP_RX,
+    };
+    use crate::gpu::gsp_rpc::func;
+    use crate::gpu::registers::RegisterIo;
+    use std::collections::BTreeMap;
+    use std::vec;
+    use std::vec::Vec;
+
+    type Responder = fn(&mut Gsp, &mut Vec<u8>, RpcHeader, &[u8]);
+
+    /// The simulated GSP-RM: its own msgq endpoint over the same buffer.
+    struct Gsp {
+        q: GspMsgQueue,
+        seen: Vec<(u32, u32)>, // (function, header sequence)
+    }
+
+    struct Host {
+        mem: Vec<u8>,
+        regs: BTreeMap<u32, u32>,
+        doorbells: u32,
+        gsp: Gsp,
+        responder: Option<Responder>,
+    }
+
+    struct Buf<'a>(&'a mut Vec<u8>);
+    impl QueueMemory for Buf<'_> {
+        fn read(&mut self, offset: usize, out: &mut [u8]) -> Result<(), NvStatus> {
+            out.copy_from_slice(&self.0[offset..offset + out.len()]);
+            Ok(())
+        }
+        fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), NvStatus> {
+            self.0[offset..offset + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    impl QueueMemory for Host {
+        fn read(&mut self, offset: usize, out: &mut [u8]) -> Result<(), NvStatus> {
+            Buf(&mut self.mem).read(offset, out)
+        }
+        fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), NvStatus> {
+            Buf(&mut self.mem).write(offset, data)
+        }
+    }
+
+    impl RegisterIo for Host {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(*self.regs.get(&offset).unwrap_or(&0))
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.regs.insert(offset, value);
+            if offset == NV_PGSP_QUEUE_HEAD_0 {
+                assert_eq!(
+                    value, 0,
+                    "the queue head register is a doorbell written with 0"
+                );
+                self.doorbells += 1;
+                self.service();
+            }
+            Ok(())
+        }
+    }
+
+    impl SequencerHost for Host {
+        fn delay_us(&mut self, _us: u32) {}
+        fn store_reg(&mut self, _index: u32, _value: u32) -> Result<(), NvStatus> {
+            Ok(())
+        }
+        fn core_op(&mut self, _op: u32) -> Result<(), NvStatus> {
+            Ok(())
+        }
+    }
+
+    impl Host {
+        /// GSP reads every command once its status queue exists.
+        fn service(&mut self) {
+            if !self.gsp.q.endpoint.rx_linked() {
+                return;
+            }
+            let mut s = vec![0u8; GSP_MSGQ_SCRATCH_BYTES];
+            while let Some(m) = self.gsp.q.receive(&mut Buf(&mut self.mem), &mut s).unwrap() {
+                self.gsp.seen.push((m.rpc.function, m.rpc.sequence));
+                let p = GSP_MSGQ_PAYLOAD_OFFSET;
+                let payload = s[p..p + m.payload_len].to_vec();
+                if let Some(r) = self.responder {
+                    r(&mut self.gsp, &mut self.mem, m.rpc, &payload);
+                }
+            }
+        }
+
+        /// GSP-RM init: create the status queue, link the command queue, process what was
+        /// queued, then post `events`.
+        fn gsp_boot(&mut self, layout: &GspQueueLayout, events: &[(u32, u32, &[u8])]) {
+            let mut ep = MsgqEndpoint::new(
+                layout.statq_offset,
+                layout.statq_bytes,
+                layout.cmdq_offset,
+                layout.cmdq_bytes,
+            );
+            ep.tx_create(
+                &mut Buf(&mut self.mem),
+                0x1000,
+                GSP_QUEUE_HEADER_ALIGN,
+                GSP_QUEUE_ELEMENT_ALIGN,
+                MSGQ_FLAGS_SWAP_RX,
+            )
+            .unwrap();
+            ep.rx_link(&mut Buf(&mut self.mem), 0x1000).unwrap();
+            self.gsp.q.endpoint = ep;
+            self.service();
+            for &(f, seq, payload) in events {
+                gsp_send(&mut self.gsp, &mut self.mem, f, seq, payload);
+            }
+        }
+    }
+
+    fn gsp_send(gsp: &mut Gsp, mem: &mut Vec<u8>, function: u32, seq: u32, payload: &[u8]) {
+        let mut s = vec![0u8; GSP_MSGQ_SCRATCH_BYTES];
+        let mut hdr = RpcHeader::request(function, payload.len() as u32, seq, 0);
+        hdr.rpc_result = 0;
+        hdr.rpc_result_private = 0;
+        gsp.q.send(&mut Buf(mem), &mut s, &hdr, payload).unwrap();
+    }
+
+    fn setup(abi: GspAbiVersion) -> (Host, GspQueueLayout, GspRpcChannel) {
+        let layout = GspQueueLayout::default_silicon();
+        let mut mem = vec![0u8; layout.total_bytes];
+        let q = GspMsgQueue::init(&layout, &mut Buf(&mut mem), |i| {
+            0x8000_0000 + i as u64 * 0x1000
+        })
+        .unwrap();
+        let host = Host {
+            mem,
+            regs: BTreeMap::new(),
+            doorbells: 0,
+            gsp: Gsp {
+                q: GspMsgQueue {
+                    endpoint: MsgqEndpoint::new(0, 0, 0, 0),
+                    tx_seq: 0,
+                    rx_seq: 0,
+                },
+                seen: Vec::new(),
+            },
+            responder: None,
+        };
+        (host, layout, GspRpcChannel::new(q, abi, 64).unwrap())
+    }
+
+    fn turing_plan(abi: GspAbiVersion) -> GspBootPlan {
+        GspBootPlan {
+            abi,
+            profile: profile_for(0x16, 0x2).unwrap(),
+            fw_family: GspFirmwareChipFamily::Tu10x,
+            radix3: GspRadix3Layout::compute(0x10000).unwrap(),
+            fwimage_bytes: 0x10000,
+            signature_bytes: 0x1000,
+        }
+    }
+
+    fn cfg() -> GspBootConfig {
+        GspBootConfig {
+            boot_id: crate::gpu::chip_arch::BootId::from_pmc_boot(0x1620_00a1, 0x1620_0000),
+            fb_size: 16 << 30,
+            wpr_meta_dma: 0x1_0000_0000,
+            radix3_elf_dma: 0x1_1000_0000,
+            bootloader_dma: 0x1_2000_0000,
+            bootloader_size: 0x1000,
+            signature_dma: 0x1_3000_0000,
+            crash_report_dma: 0x1_4000_0000,
+            crash_report_size: 0x1000,
+            ring_pages: 0,
+            max_poll_iters: 8,
+            confidential_compute: false,
+        }
+    }
+
+    #[test]
+    fn mctp_abi_is_not_carried_over_msgq() {
+        let (_, _, ch) = setup(GspAbiVersion::R595);
+        assert_eq!(
+            GspRpcChannel::new(ch.queue, GspAbiVersion::R620, 1).map(|_| ()),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+    }
+
+    /// The boot queues SET_SYSTEM_INFO and SET_REGISTRY (header sequence 0) before GSP runs,
+    /// points the mailbox at the libos arguments, links the status queue and waits for INIT_DONE.
+    #[test]
+    fn turing_r595_boot_over_msgq_reaches_init_done() {
+        let (mut host, layout, mut ch) = setup(GspAbiVersion::R595);
+        let mut scratch = vec![0u8; GSP_MSGQ_SCRATCH_BYTES];
+        let sysinfo = [0x5a; 0x3b0];
+        let registry = [0x11; 0x40];
+        // Commands sent before GSP has linked the command queue only accumulate.
+        ch.send_async(&mut host, &mut scratch, func::GSP_SET_SYSTEM_INFO, &sysinfo)
+            .unwrap();
+        assert!(host.gsp.seen.is_empty());
+        // The real sequence on a fresh channel: GSP comes up (creates its queue, will process the
+        // queued commands on the doorbell) and posts INIT_DONE with sequence 0, bIsD3Hot = 1.
+        let (mut host, _, mut ch) = setup(GspAbiVersion::R595);
+        host.gsp_boot(&layout, &[(event::GSP_INIT_DONE, 0, &[1])]);
+        let out = execute_gsp_boot_msgq(
+            &mut host,
+            turing_plan(GspAbiVersion::R595),
+            &cfg(),
+            0x0000_0004_0000_0000,
+            &mut ch,
+            &mut scratch,
+            &sysinfo,
+            &registry,
+        )
+        .unwrap();
+        assert_eq!(out.init_done.d3_hot, Some(true));
+        // Both async RPCs carried header sequence 0 and went out as queue messages 0 and 1.
+        assert_eq!(
+            host.gsp.seen,
+            [(func::GSP_SET_SYSTEM_INFO, 0), (func::SET_REGISTRY, 0)]
+        );
+        assert_eq!(ch.queue.tx_seq, 2);
+        assert_eq!(host.doorbells, 2);
+        // Turing: NV_PGSP_FALCON_MAILBOX0/1 hold the libos init-argument address.
+        assert_eq!(host.regs[&0x0011_0040], 0x0000_0000);
+        assert_eq!(host.regs[&0x0011_0044], 0x0000_0004);
+    }
+
+    #[test]
+    fn boot_times_out_when_gsp_never_creates_its_queue() {
+        let (mut host, _, mut ch) = setup(GspAbiVersion::R595);
+        let mut scratch = vec![0u8; GSP_MSGQ_SCRATCH_BYTES];
+        assert_eq!(
+            execute_gsp_boot_msgq(
+                &mut host,
+                turing_plan(GspAbiVersion::R595),
+                &cfg(),
+                0x4000,
+                &mut ch,
+                &mut scratch,
+                &[0; 0x3b0],
+                &[0; 8],
+            )
+            .map(|_| ()),
+            Err(NV_ERR_TIMEOUT)
+        );
+    }
+
+    #[test]
+    fn init_done_needs_sequence_0_and_boot_events_are_handled() {
+        let (mut host, layout, mut ch) = setup(GspAbiVersion::R595);
+        let mut scratch = vec![0u8; GSP_MSGQ_SCRATCH_BYTES];
+        host.gsp_boot(
+            &layout,
+            &[
+                (event::UCODE_LIBOS_PRINT, 0, &[]),
+                (event::GSP_RUN_CPU_SEQUENCER, 0, &[0; 0x28]), // ignored under R595
+                (event::GSP_INIT_DONE, 4, &[1]),               // wrong sequence: ignored
+                (event::GSP_INIT_DONE, 0, &[0]),
+            ],
+        );
+        ch.queue.link_status_queue(&mut host).unwrap();
+        let s = ch.wait_init_done(&mut host, &mut scratch).unwrap();
+        assert_eq!(s.d3_hot, Some(false));
+        assert_eq!(s.sequencer_cmds_executed, 0);
+
+        let (mut host, layout, mut ch) = setup(GspAbiVersion::R595);
+        host.gsp_boot(&layout, &[(event::r595::GSP_LOAD_EXEC_HS_BINARY, 0, &[])]);
+        ch.queue.link_status_queue(&mut host).unwrap();
+        assert_eq!(
+            ch.wait_init_done(&mut host, &mut scratch).map(|_| ()),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert!(ch.fatal);
+    }
+
+    /// A synchronous call: header sequences count up per RPC (and per continuation record),
+    /// the reply is matched on the first sequence and may itself be split.
+    #[test]
+    fn call_numbers_sync_rpcs_and_reassembles_split_replies() {
+        let (mut host, layout, mut ch) = setup(GspAbiVersion::R595);
+        let mut scratch = vec![0u8; GSP_MSGQ_SCRATCH_BYTES];
+        host.gsp_boot(&layout, &[]);
+        ch.queue.link_status_queue(&mut host).unwrap();
+        // GSP answers each primary RPC with a 100 KiB reply split like _issueRpcLarge.
+        host.responder = Some(|gsp, mem, rpc, _payload| {
+            if rpc.function == func::CONTINUATION_RECORD {
+                return;
+            }
+            let reply: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+            let mut sp = ContinuationSplitter::new(
+                rpc.function,
+                &reply,
+                rpc.sequence,
+                0,
+                GSP_MSGQ_MAX_RPC_BYTES,
+            )
+            .unwrap();
+            while let Some((h, chunk)) = sp.next_chunk() {
+                gsp_send(gsp, mem, h.function, h.sequence, chunk);
+            }
+        });
+        let mut out = vec![0u8; 100_000];
+        // A 70 KiB request: one primary + one continuation record.
+        let req = vec![0x33u8; 70_000];
+        let (st, n) = ch
+            .call(
+                &mut host,
+                &mut scratch,
+                func::GSP_RM_CONTROL,
+                &req,
+                &mut out,
+                100_000,
+            )
+            .unwrap();
+        assert_eq!((st, n), (NvStatus::OK, 100_000));
+        assert_eq!(out[99_999], (99_999u32 % 251) as u8);
+        assert_eq!(
+            host.gsp.seen,
+            [(func::GSP_RM_CONTROL, 0), (func::CONTINUATION_RECORD, 1)]
+        );
+        assert_eq!(ch.rpc_sequence, 2);
+        // The next call starts at sequence 2.
+        ch.call(
+            &mut host,
+            &mut scratch,
+            func::GSP_RM_CONTROL,
+            &[1, 2, 3],
+            &mut out,
+            100_000,
+        )
+        .unwrap();
+        assert_eq!(host.gsp.seen.last(), Some(&(func::GSP_RM_CONTROL, 2)));
+    }
+
+    #[test]
+    fn a_fatal_event_waiting_while_idle_blocks_the_next_rpc() {
+        let (mut host, layout, mut ch) = setup(GspAbiVersion::R595);
+        let mut scratch = vec![0u8; GSP_MSGQ_SCRATCH_BYTES];
+        host.gsp_boot(&layout, &[(event::r595::FORCED_DRIVER_SHUTDOWN, 0, &[])]);
+        ch.queue.link_status_queue(&mut host).unwrap();
+        let mut out = [0u8; 16];
+        assert_eq!(
+            ch.call(
+                &mut host,
+                &mut scratch,
+                func::GSP_RM_CONTROL,
+                &[],
+                &mut out,
+                16
+            ),
+            Err(NV_ERR_RESET_REQUIRED)
+        );
+        // Nothing was sent.
+        assert_eq!(ch.queue.tx_seq, 0);
+        assert_eq!(
+            ch.call(
+                &mut host,
+                &mut scratch,
+                func::GSP_RM_CONTROL,
+                &[],
+                &mut out,
+                16
+            ),
+            Err(NV_ERR_RESET_REQUIRED)
+        );
+    }
+}
