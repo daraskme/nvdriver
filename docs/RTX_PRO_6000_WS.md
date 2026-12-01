@@ -13,9 +13,9 @@ between the current tree and a working GB202 boot, in the order the code would r
 They were checked against NVIDIA's open sources (`open-gpu-kernel-modules` tags `580.178.04`
 and `595.99.02`):
 
-0. **No matching firmware on a 595-only host.** The bring-up path (`gsp_bringup.rs`) first
-   requests `nvidia/<release>/gsp_ga10x.bin` for a release its ABI knows (580.178.04 or 620.x),
-   before it locks registers. A host that only has `nvidia/595.99.02/` stops there.
+0. ~~**No matching firmware on a 595-only host.**~~ *Fixed on this branch* by `gsp_abi=595`
+   (item 6). The bring-up path requests `nvidia/<release>/gsp_ga10x.bin` for a release its ABI
+   knows, before it locks registers. With only 580/620 known, a 595-only host stopped there.
 1. **No boot ucode for GB20x.** This is reached only when a matching firmware file loads.
    `gsp_ucode::bootloader_for` returns an image only for `Tu10x`/`Tu11x`, so for GB202,
    `prepare_boot_payload_dma` (`src/nvidia/kernel/gsp_bringup.rs`) stops with `-95`
@@ -60,18 +60,120 @@ and `595.99.02`):
    (it used to call `+0x68` `is_passthru`). It was not re-run here because it needs the
    580.178.04 `nv-kernel.o_binary`. The encoder is still not called from the live path
    (item 4).
-6. **No 595 ABI.** In the standard stock-driver setup on this host, the kernel module and
-   `libcuda.so` come from the same release (595.99.02). CUDA Forward Compatibility packages
-   exist for some SKUs, but this host does not use them. nvdriver only speaks GSP ABI 580 and
-   620. 595 keeps the 580-style legacy message queue (no MCTP/NVDM/GMCAPI headers), so `R595`
-   is a delta on `R580`, not on `R620`. The delta does include the libos init arguments (see
-   below), so 580 boot arguments cannot be reused unchanged.
+6. ~~**No 595 ABI.**~~ *Added on this branch* as `gsp_abi=595` (`GspAbiVersion::R595`). This
+   selects the **595 GSP wire format only**. The userspace side (ioctl and RM control
+   parameter layouts, which `libcuda.so` talks to) is still modelled on 580, and between 580
+   and 595 `nvos.h` and 58 RM control headers changed. So `driver_version=595.99.02` alone
+   does not make 595 userspace work, and that combination has not been validated. 595 keeps
+   the 580-style legacy message-queue framing: element header 0x30, RPC header 0x20, XOR
+   checksum, 4 KiB elements, at most 16 per message. 595's `message_queue_cpu.c` now sets these
+   at runtime, so `R595` shares the R580 framing code. What it covers:
+   - **Firmware and framing:** the `gsp_abi=595` module parameter, `GspFwRelease::V595_99_02`
+     (`nvidia/595.99.02/gsp_{tu10x,ga10x}.bin`, `.fwversion` `595.99.02` only), and legacy
+     framing on the boot and RPC paths. The real 595 containers on this host parse and are
+     accepted only by R595.
+   - **Events (`classify_gsp_event`):** 595 no longer runs `GSP_RUN_CPU_SEQUENCER`; its event
+     dispatcher logs it as unexpected. Instead it handles `GSP_LOAD_EXEC_GENERIC_BOOTLOADER`
+     and `GSP_LOAD_EXEC_HS_BINARY` (`_kgspRpcLoadAndExecute*`), which nvdriver has **not**
+     ported. Under R595 the sequencer event is therefore ignored, the two `LOAD_EXEC` events
+     stop the boot or RPC with `NOT_SUPPORTED`, and `PMU_HALTED` / `FORCED_DRIVER_SHUTDOWN`
+     mark the session fatal. As with 595's `bFatalError`, every later RPC then gets
+     `NV_ERR_RESET_REQUIRED`. Events that arrive while no RPC is in flight are drained
+     (`drain_pending_gsp_events`) before the next RPC is sent, so a fatal one stops it before
+     it goes out. If the session turns fatal during the post-boot `SET_REGISTRY`, it is torn
+     down and the boot reports the error instead of success. Under R595, `GSP_INIT_DONE`
+     completes the boot only with RPC sequence 0, as 595's `rpcRecvPoll(INIT_DONE, 0)` does,
+     and its `bIsD3Hot` payload is reported (`InitDoneSummary::d3_hot` / `GspBootOutcome::d3_hot`).
+     It is not stored in any power-transition state, because nvdriver has no GC6/GCOFF state
+     yet. A session that turned fatal is not silently reused when the node is opened again;
+     that open fails until the session is torn down. Tests:
+     `gsp_events_are_classified_per_abi`,
+     `r595_boot_fails_closed_on_unported_or_fatal_events`,
+     `pending_events_are_drained_before_the_next_rpc`,
+     `r595_init_done_needs_sequence_0_and_reports_d3_hot`, and
+     `full_gsp_boot_r595_uses_legacy_framing`, which checks that the sequencer stream is
+     consumed but not run. The event tables are `event::r580` / `event::r595` /
+     `event::num_events(abi)`. The old top-level `TRIGGER_BUGCHECK = 0x1023` was labelled as a
+     580 value, but in 580 0x1023 is `NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE`.
+   - **RPC versions:** 595 negotiates VGX 0x2D03 (580: 0x2B13). `tools/oracle_gsp_595.py`
+     evaluates every `IsIPVersionInRange` selection in `g_rpc_private.h` for both versions:
+     exactly six RPC encoders change. The ones a GSP client uses are `MAP_MEMORY_DMA` and
+     `UNMAP_MEMORY_DMA`, both moving to `v2C_05`. `MapMemoryDmaPayload::encode_for(R595)` now
+     sends v2C_05 (`kindOverride` in the old padding at `+0x24`). The kind is resolved the way
+     `virtmemMapTo` resolves it. `PAGE_KIND_OVERRIDE` sends `kindOverride`, and neither flag
+     sends 0. Setting both `PAGE_KIND_OVERRIDE` and `PAGE_KIND_VIRTUAL` is `INVALID_ARGUMENT`
+     in every ABI. `PAGE_KIND_VIRTUAL` needs the virtual memory's own kind, which nvdriver does
+     not track, so under R595 it is `NOT_SUPPORTED`. Not ported: the per-GPU
+     `FB_IS_KIND_SUPPORTED` check on an explicit override, and the kind conversion 595 applies
+     for `ENABLE_FORCE_COMPRESSED_MAP`. nvdriver does not send
+     `UNMAP_MEMORY_DMA` yet; when it does, 595's v2C_05 adds a `size` field. The other four
+     (`rpcRmApiControl`, `rpcAllocObject`, `rpcGetStaticData`, `rpcCtrlGetNvlinkStatus`) are
+     vGPU-guest paths. GSP clients go through `rpcRmApiControl_GSP` / `rpcRmApiAlloc_GSP`.
+   - **Payload layouts:** `GspSetSystemInfo::encode_for(R595)` (0x3b0),
+     `GspArgumentsCached::encode_for(R580|R595)` (0x58 / 0x88, with
+     `MessageQueueInitArguments::with_595_queue_params`), and `GspStaticInfoHandles::decode_for`
+     (`hInternalClient` at 0x6c0 / 0x600). They are checked byte for byte against C-built
+     goldens for both releases (`testdata/gsp_{system_info,arguments_cached}_{580,595}.golden`),
+     and every offset constant is checked by `tools/oracle_gsp_595.py`. They are library code
+     until roadmap step 5 wires them in.
+7. ~~**`NV_ESC_RM_MAP_MEMORY_DMA` read the wrong field.**~~ *Fixed on this branch.* This affected
+   every ABI, because `NVOS46_PARAMETERS` is identical in 580 and 595. The ioctl handler read
+   and wrote `dmaOffset` at `+0x28`, which is `kindOverride`; `flags2` is at `+0x24` and
+   `dmaOffset` at `+0x30`. It also ignored `flags2` and `kindOverride`. `Nvos46Params` now
+   decodes the ioctl, and the oracle checks its offsets. Test:
+   `nvos46_ioctl_reads_dma_offset_at_0x30_not_kind_override`.
+8. **Firmware-data DMA budget.** The kernel sized the radix3 firmware-data runs for 64 MiB.
+   595.99.02 `gsp_ga10x.bin` (the container GB20x loads) has a 72,830,976-byte `.fwimage`, so
+   once item 1 is solved it would fail with `-ENOMEM`. (Today GB202 stops earlier, at item 1.)
+   The budget is now `GSP_RADIX3_DATA_MAX_BYTES` (112 MiB). It has to fit in the boot path's
+   single 64-slot DMA context next to 7 fixed buffers, and a compile-time assertion in
+   `gsp_bringup.rs` checks that. `real_container_parses_and_sizes` checks a real container
+   against the budget, for example with
+   `NV_RS_GSP_CONTAINER=/lib/firmware/nvidia/595.99.02/gsp_ga10x.bin`.
+
+### Protocol gaps shared by R580 and R595 (found while reviewing R595)
+
+None of these is new in 595. The current GSP path diverges from NVIDIA's CPU-RM in both releases
+(checked against `kernel_gsp.c` / `message_queue_cpu.c` / `rpc.c` of both tags):
+
+- **Queue doorbell.** NVIDIA advances the shared-memory `msgq` `writePtr` and writes `0` to the
+  BAR0 queue HEAD as a notification. nvdriver writes the new page index to HEAD and reads the
+  receive position from BAR0. NVIDIA's default queues are also much larger (256 KiB each
+  against nvdriver's 16 KiB, with an 8 KiB receive scratch).
+- **Sequence numbers.** NVIDIA checks each element's `seqNum` against `rxSeqNum`. nvdriver
+  does not, so a stale but correctly checksummed message could be processed twice. (595 also
+  advances `rxSeqNum` when marking a message consumed fails; 580 does not.) The queue
+  element's `seqNum` and the RPC header's `sequence` are separate counters. NVIDIA sends the
+  short asynchronous boot RPCs with RPC `sequence` 0, and 580 also waits for `GSP_INIT_DONE`
+  with sequence 0. nvdriver enforces that only under R595.
+- **libos arguments.** The Turing mailbox should point at a `LibosMemoryRegionInitArgument[]`
+  whose `RMARGS` entry points at `GSP_ARGUMENTS_CACHED`. nvdriver passes the WPR-meta address.
+  NVIDIA also queues the initial RPCs (`GSP_SET_SYSTEM_INFO`, packed `SET_REGISTRY`) at a
+  specific point in each chip's boot (on Turing, after Booter load and before the
+  `FALCON_OS` write).
+- **Session locking.** A session becomes visible to ioctls (`install`) before boot finishes its
+  post-boot `SET_REGISTRY`, and nothing serialises send, receive and teardown on one session.
+  Two RPCs in flight on the same session can consume each other's replies. Since the R595 work
+  that includes the pre-send event drain dropping another caller's reply as stale. A teardown
+  can also free a workspace another caller is still using.
+- **Event delivery.** NVIDIA handles GSP events in its interrupt bottom half. nvdriver sees them
+  only while a boot or RPC is polling (and in the pre-send drain, which reads at most one
+  ring's worth). A fatal event that arrives while the GPU is idle is found at the next RPC.
+- **Kernel-side tests.** The `#[cfg(test)]` code in `src/nvidia/kernel/gsp_bringup.rs` is not
+  built by `cargo test` or `tools/validate_all.sh`, and it no longer matches current
+  signatures. Its RPC round-trip mock also publishes the reply before the request, which the
+  pre-send drain would now consume. All GSP tests that actually run are in the core crate.
+- **Boot completion.** After `GSP_INIT_DONE`, NVIDIA negotiates with `SET_GUEST_SYSTEM_INFO` and
+  sends `GET_GSP_STATIC_INFO` with a full-size (0x638 in 595) buffer, then waits for the reply.
+  nvdriver sends an empty request plus `GSP_INIT_POST_OBJGPU`, which is marked deprecated in
+  both releases, and reports `Ready` without checking any reply.
 
 ## 580.178.04 → 595.99.02 GSP deltas (compiler-exact)
 
-`tools/oracle_gsp_595.py` measures all four structures. It needs shallow checkouts of both tags,
-checks each checkout's `version.mk`, and reads `GSP_SET_SYSTEM_INFO_BYTES` straight from
-`gsp_rpc.rs`. Everything in this table was confirmed either by that tool or by diffing the two
+`tools/oracle_gsp_595.py` measures these structures plus `GSP_MSG_QUEUE_ELEMENT` and
+`ACPI_METHOD_DATA`. It needs shallow checkouts of both tags, checks each checkout's `version.mk`,
+compares every layout constant in `gsp_rpc.rs` with the measured value, and builds the golden
+images (`--golden-write DIR` / `--golden-check DIR`). Everything in this table was confirmed either by that tool or by diffing the two
 tags' headers.
 
 | Item | 580.178.04 | 595.99.02 |
@@ -125,13 +227,19 @@ re-applies 300 W over any limit set with `tune-stock.sh`.
    images.~~ Done (status item 5).
 2. ~~Pass the selected ABI through `execute_gsp_boot` instead of hard-coding R580.~~ Done
    (status item 3).
-3. Add `GspAbiVersion::R595` and `GspFwRelease::V595_99_02`: legacy framing, the 595 event table,
-   the 0x40 `MESSAGE_QUEUE_INIT_ARGUMENTS` and 0x88 `GSP_ARGUMENTS_CACHED` boot arguments,
-   the 0x3b0 `GspSystemInfo`, the 0x638 `GspStaticConfigInfo` offsets, and
-   `driver_version=595.99.02`.
+3. ~~Add `GspAbiVersion::R595` and `GspFwRelease::V595_99_02`.~~ Done for the GSP wire format
+   (status item 6). The payload encoders exist but are not wired in yet; that is step 5.
 4. Add GB20x boot ucode and port the FSP Chain-of-Trust boot (GH100 base plus GB100/GB202
    overrides), with mock-BAR0 tests in the style of `tools/mock_gv100_diff.py`.
-5. Wire the real `GspSystemInfo` and `SET_REGISTRY` payloads into `execute_gsp_boot_with_abi`.
-6. Run live tests only where a GB202 failure cannot take the host's console or management
+5. Add a per-session lock over send, receive and teardown, publish a session only after its
+   boot completes, and process GSP events from the interrupt path. Then close the other
+   shared protocol gaps above: shared-memory queue pointers and doorbell, `seqNum`
+   checks, `LibosMemoryRegionInitArgument` + `RMARGS` → `GSP_ARGUMENTS_CACHED`, the real
+   `GspSystemInfo` / `SET_REGISTRY` in NVIDIA's order, `SET_GUEST_SYSTEM_INFO`, and a checked
+   `GET_GSP_STATIC_INFO` reply (`GspStaticInfoHandles`). For R595, also port
+   `GSP_LOAD_EXEC_GENERIC_BOOTLOADER` / `GSP_LOAD_EXEC_HS_BINARY`.
+6. Model the 595 userspace ABI (`nvos.h`, RM control parameter changes) before pairing
+   `gsp_abi=595` with 595 userspace.
+7. Run live tests only where a GB202 failure cannot take the host's console or management
    access with it. That means an independent management path (serial, BMC or SSH from another
    machine) and, preferably, a VFIO guest, following the safety rules in `AGENTS.md`.

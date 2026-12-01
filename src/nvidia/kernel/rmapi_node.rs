@@ -1798,9 +1798,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_driver_version(ptr: *const u8, len: usi
 }
 
 /// Sets the GSP-RM wire protocol ABI version (`620` = 620.70.06 MCTP+NVDM default,
-/// `580` = 580.178.04 legacy).
+/// `595` = 595.99.02 legacy, `580` = 580.178.04 legacy).
 ///
-/// Returns `false` when `gsp_abi_ver` is neither `580` nor `620`; the active ABI is
+/// Returns `false` when `gsp_abi_ver` is not `580`, `595` or `620`; the active ABI is
 /// then left unchanged, so an out-of-range `gsp_abi` module parameter keeps the
 /// default framing instead of silently selecting the 620 wire protocol.
 #[no_mangle]

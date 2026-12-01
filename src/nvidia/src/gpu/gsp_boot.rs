@@ -420,6 +420,13 @@ pub const fn calculate_wpr_carveout_size(
     (total, true)
 }
 
+/// Largest `.fwimage` the radix3 data runs are sized for. Measured containers: 580.178.04
+/// `gsp_tu10x.bin` is about 30 MB, and 595.99.02 `gsp_ga10x.bin` (the one GB20x/GB202 loads)
+/// is 72,830,976 bytes, which is more than the old 64 MiB budget. The kernel boot path holds
+/// these runs in one 64-slot DMA context next to 7 fixed buffers, so at 2 MiB per run the
+/// ceiling is 57 runs (114 MiB); 112 MiB keeps a slot spare (checked in `gsp_bringup.rs`).
+pub const GSP_RADIX3_DATA_MAX_BYTES: u64 = 112 << 20;
+
 /// 3-level Radix3 page-table geometry matching `_nv041234rm` (`kgspCreateRadix3` `[A]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GspRadix3Layout {

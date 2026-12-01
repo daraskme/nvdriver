@@ -14,6 +14,7 @@
 #include "pci_adapter.h"
 #endif
 #include "dma_adapter.h"
+/* Mirrored as NV_RS_DMA_SLOTS in src/nvidia/kernel/gsp_bringup.rs (radix3 run budget). */
 #define NV_RS_DMA_SLOTS 64
 /*
  * Per-allocation ceiling. No GSP boot request needs one huge coherent buffer: the

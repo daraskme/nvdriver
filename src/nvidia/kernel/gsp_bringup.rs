@@ -30,14 +30,14 @@ use nv_rs_core::{
         chip_arch::{ArchFamily, BootId},
         gsp_boot::{
             reset_gsp_falcon, reset_gsp_falcon_applies_to, GspFirmwareChipFamily, GspFwWprMeta,
-            GspRadix3Layout, PageRun,
+            GspRadix3Layout, PageRun, GSP_RADIX3_DATA_MAX_BYTES,
         },
         gsp_image,
         gsp_rpc::{
             event, func, ContinuationAssembler, DupObjectPayload, FreePayload, GspAbiVersion,
-            GspPostNocatRecord, MapMemoryDmaPayload, RmAllocHeader, RmControlHeader,
+            GspPostNocatRecord, MapMemoryDmaPayload, Nvos46Params, RmAllocHeader, RmControlHeader,
             UnloadingGuestDriverPayload, ALLOC_ROOT_PAYLOAD_BYTES, DEFAULT_GSP_ABI,
-            DUP_OBJECT_PAYLOAD_BYTES, FREE_PAYLOAD_BYTES, MAP_MEMORY_DMA_PAYLOAD_BYTES,
+            DUP_OBJECT_PAYLOAD_BYTES, FREE_PAYLOAD_BYTES, MAP_MEMORY_DMA_PAYLOAD_BYTES, NVOS46_BYTES,
             MSG_ELEM_HEADER_BYTES, MSG_ELEM_HDR_620_NO_ENC, MSG_PAGE_BYTES, RM_ALLOC_HEADER_BYTES,
             RM_CONTROL_HEADER_BYTES, RPC_HEADER_BYTES, UNLOADING_GUEST_DRIVER_V1_BYTES,
         },
@@ -61,8 +61,17 @@ const GSP_WPR_META_DMA_BYTES: u64 = 0x1000;
 /// run size is only an allocator choice: this keeps the ~30 MB `.fwimage` from ever needing a
 /// single contiguous allocation while staying far below the per-context DMA slot count.
 const GSP_RADIX3_CHUNK_BYTES: u64 = 0x20_0000;
-/// Runs needed to cover 64 MiB of firmware data at [`GSP_RADIX3_CHUNK_BYTES`].
-const GSP_RADIX3_MAX_CHUNKS: usize = 32;
+/// Runs needed to cover [`GSP_RADIX3_DATA_MAX_BYTES`] (112 MiB) of firmware data at
+/// [`GSP_RADIX3_CHUNK_BYTES`]. The old 32 runs (64 MiB) would refuse the 72.8 MB 595.99.02
+/// `gsp_ga10x.bin` with `-ENOMEM`.
+const GSP_RADIX3_MAX_CHUNKS: usize =
+    GSP_RADIX3_DATA_MAX_BYTES.div_ceil(GSP_RADIX3_CHUNK_BYTES) as usize;
+/// `NV_RS_DMA_SLOTS` in `kernel-open/nvidia/dma_adapter.c`: buffers one DMA context can hold.
+const NV_RS_DMA_SLOTS: usize = 64;
+/// Boot buffers allocated in the same context as the radix3 data runs: WPR meta, cmdq, msgq,
+/// radix3 page tables, signature, crash report and bootloader.
+const GSP_BOOT_FIXED_DMA_BUFFERS: usize = 7;
+const _: () = assert!(GSP_RADIX3_MAX_CHUNKS + GSP_BOOT_FIXED_DMA_BUFFERS <= NV_RS_DMA_SLOTS);
 const GSP_DEFAULT_FB_SIZE: u64 = 16u64 << 30;
 const GSP_BOOT_POLL_ITERS: u32 = 100_000;
 const GSP_RPC_POLL_ITERS: u32 = 100_000;
@@ -725,6 +734,9 @@ pub struct GspRpcEngine {
     pub sequencer_cmds_executed: u32,
     pub nocat_records_seen: u32,
     pub last_nocat: Option<GspPostNocatRecord>,
+    /// Set by a fatal GSP event (`classify_gsp_event`); every later RPC then fails with
+    /// `NV_ERR_RESET_REQUIRED`, like 595's `bFatalError`.
+    pub fatal: bool,
 }
 
 impl GspRpcEngine {
@@ -735,6 +747,7 @@ impl GspRpcEngine {
             sequencer_cmds_executed: 0,
             nocat_records_seen: 0,
             last_nocat: None,
+            fatal: false,
         }
     }
 
@@ -781,6 +794,35 @@ impl GspRpcEngine {
         expected_rx_len: usize,
         abi: GspAbiVersion,
     ) -> Result<(NvStatus, usize), NvStatus> {
+        if self.fatal {
+            return Err(gsp_transport::NV_ERR_RESET_REQUIRED);
+        }
+        // Handle events that arrived while idle first, so a fatal one stops this RPC before
+        // it is sent (595 processes events in its interrupt bottom half, serialised with sends).
+        let mut stats = gsp_transport::GspEventStats::default();
+        let pending = gsp_transport::drain_pending_gsp_events(
+            host,
+            &mut self.indices,
+            PRIMARY_QUEUE_ID,
+            msgq,
+            scratch,
+            abi,
+            GSP_RING_PAGES,
+            &mut stats,
+        )?;
+        self.sequencer_cmds_executed = self
+            .sequencer_cmds_executed
+            .saturating_add(stats.sequencer_cmds_executed);
+        self.nocat_records_seen = self
+            .nocat_records_seen
+            .saturating_add(stats.nocat_records_seen);
+        if stats.last_nocat.is_some() {
+            self.last_nocat = stats.last_nocat;
+        }
+        if let Some(status) = pending {
+            self.fatal = true;
+            return Err(status);
+        }
         let (start_seq, _packets) = match abi {
             GspAbiVersion::R620 => gsp_transport::send_rpc_fragmented_620(
                 host,
@@ -793,7 +835,7 @@ impl GspRpcEngine {
                 0,
                 MSG_PAGE_BYTES - MSG_ELEM_HDR_620_NO_ENC,
             )?,
-            GspAbiVersion::R580 => gsp_transport::send_rpc_fragmented(
+            GspAbiVersion::R580 | GspAbiVersion::R595 => gsp_transport::send_rpc_fragmented(
                 host,
                 &mut self.indices,
                 PRIMARY_QUEUE_ID,
@@ -810,7 +852,7 @@ impl GspRpcEngine {
         let polls = self.max_poll_iters.max(1);
         let pstart = match abi {
             GspAbiVersion::R620 => MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES,
-            GspAbiVersion::R580 => MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES,
+            GspAbiVersion::R580 | GspAbiVersion::R595 => MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES,
         };
         for _ in 0..polls {
             let received = match abi {
@@ -822,7 +864,7 @@ impl GspRpcEngine {
                     scratch,
                 )?
                 .map(|(_, rpc, plen)| (rpc, plen)),
-                GspAbiVersion::R580 => gsp_transport::recv_rpc(
+                GspAbiVersion::R580 | GspAbiVersion::R595 => gsp_transport::recv_rpc(
                     host,
                     &mut self.indices,
                     PRIMARY_QUEUE_ID,
@@ -833,26 +875,33 @@ impl GspRpcEngine {
             };
             match received {
                 Some((rpc, plen)) => {
-                    if rpc.function == event::GSP_RUN_CPU_SEQUENCER {
-                        let ran = gsp_transport::dispatch_sequencer_event(
-                            host,
-                            &rpc,
-                            &scratch[pstart..pstart + plen],
-                        )?;
-                        self.sequencer_cmds_executed =
-                            self.sequencer_cmds_executed.saturating_add(ran);
-                        continue;
-                    }
-                    if rpc.function == event::GSP_POST_NOCAT_RECORD {
-                        if let Ok(rec) =
-                            GspPostNocatRecord::decode(&scratch[pstart..pstart + plen])
-                        {
-                            self.last_nocat = Some(rec);
-                        }
-                        self.nocat_records_seen = self.nocat_records_seen.saturating_add(1);
-                        continue;
-                    }
                     if rpc.function >= event::FIRST_EVENT {
+                        match gsp_transport::classify_gsp_event(abi, rpc.function) {
+                            gsp_transport::GspEventAction::RunSequencer => {
+                                let ran = gsp_transport::dispatch_sequencer_event(
+                                    host,
+                                    &rpc,
+                                    &scratch[pstart..pstart + plen],
+                                )?;
+                                self.sequencer_cmds_executed =
+                                    self.sequencer_cmds_executed.saturating_add(ran);
+                            }
+                            gsp_transport::GspEventAction::NocatRecord => {
+                                if let Ok(rec) =
+                                    GspPostNocatRecord::decode(&scratch[pstart..pstart + plen])
+                                {
+                                    self.last_nocat = Some(rec);
+                                }
+                                self.nocat_records_seen =
+                                    self.nocat_records_seen.saturating_add(1);
+                            }
+                            gsp_transport::GspEventAction::Fatal(status) => {
+                                self.fatal = true;
+                                return Err(status);
+                            }
+                            gsp_transport::GspEventAction::InitDone
+                            | gsp_transport::GspEventAction::Ignore => {}
+                        }
                         // Other async GSP notification events (e.g. POST_EVENT, UCODE_LIBOS_PRINT)
                         continue;
                     }
@@ -1079,8 +1128,9 @@ impl GspRpcEngine {
         rx_buf: &mut [u8],
         payload: &mut MapMemoryDmaPayload,
     ) -> Result<NvStatus, NvStatus> {
+        let abi = gsp_abi();
         let n = payload
-            .encode(tx_buf)
+            .encode_for(abi, tx_buf)
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         let (st, rx_len) = self.rpc_call(
             host,
@@ -1093,7 +1143,7 @@ impl GspRpcEngine {
             MAP_MEMORY_DMA_PAYLOAD_BYTES,
         )?;
         if st == NvStatus::OK && rx_len >= MAP_MEMORY_DMA_PAYLOAD_BYTES {
-            if let Ok(decoded) = MapMemoryDmaPayload::decode(&rx_buf[..rx_len]) {
+            if let Ok(decoded) = MapMemoryDmaPayload::decode_for(abi, &rx_buf[..rx_len]) {
                 payload.dma_offset = decoded.dma_offset;
             }
         }
@@ -1405,6 +1455,17 @@ pub fn has_session_for(gpu_id: u32) -> bool {
     unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_session(gpu_id) }
 }
 
+/// Returns `true` if `gpu_id`'s live session saw a fatal GSP event (see
+/// `gsp_transport::classify_gsp_event`) and refuses every RPC until it is torn down.
+pub fn session_is_fatal(gpu_id: u32) -> bool {
+    unsafe {
+        (*ptr::addr_of!(GSP_SESSIONS))
+            .sessions
+            .iter()
+            .any(|s| s.active && s.gpu_id == gpu_id && s.engine.fatal)
+    }
+}
+
 /// Returns `true` if any Turing–Blackwell GPU has an active live GSP-RM RPC session.
 pub fn any_active_session() -> bool {
     unsafe { (*ptr::addr_of!(GSP_SESSIONS)).any_active() }
@@ -1580,17 +1641,19 @@ pub fn forward_escape(
             wr_u32_le(top, 24, st.0);
             Some(st)
         }
-        // NV_ESC_RM_MAP_MEMORY_DMA (0x57, 0x40 bytes: hClient, hDevice, hDma, hMemory, offset, length, flags, dmaOffset, status)
-        0x57 if top.len() >= 0x40 => {
-            let mut payload = MapMemoryDmaPayload {
-                client: rd_u32_le(top, 0x00),
-                device: rd_u32_le(top, 0x04),
-                dma: rd_u32_le(top, 0x08),
-                memory: rd_u32_le(top, 0x0c),
-                offset: rd_u64_le(top, 0x10),
-                length: rd_u64_le(top, 0x18),
-                flags: rd_u32_le(top, 0x20),
-                dma_offset: rd_u64_le(top, 0x28),
+        // NV_ESC_RM_MAP_MEMORY_DMA (0x57): NVOS46_PARAMETERS, 0x40 bytes. dmaOffset is at
+        // +0x30 (in/out), after flags2 @0x24 and kindOverride @0x28; this used to read and
+        // write +0x28 (kindOverride) as dmaOffset.
+        0x57 if top.len() >= NVOS46_BYTES => {
+            let Ok(params) = Nvos46Params::decode(top) else {
+                return Some(NvStatus::INVALID_ARGUMENT);
+            };
+            let mut payload = match params.rpc_payload(gsp_abi()) {
+                Ok(p) => p,
+                Err(st) => {
+                    let _ = Nvos46Params::write_reply(top, None, st.0);
+                    return Some(st);
+                }
             };
             let st = session
                 .engine
@@ -1604,10 +1667,8 @@ pub fn forward_escape(
                     &mut payload,
                 )
                 .unwrap_or_else(|e| e);
-            if st == NvStatus::OK {
-                wr_u64_le(top, 0x28, payload.dma_offset);
-            }
-            wr_u32_le(top, 0x38, st.0);
+            let dma_offset = (st == NvStatus::OK).then_some(payload.dma_offset);
+            let _ = Nvos46Params::write_reply(top, dma_offset, st.0);
             Some(st)
         }
         _ => None,
@@ -1668,6 +1729,10 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     // `GspSessionPool::install` would then tear down (reset included) the session it had
     // just created, publishing a session whose engine is stopped.
     if level >= 9 && has_session_for(unsafe { nv_rs_pci_gpu_id(pci) }) {
+        // ...unless that session is fatal: like 595's `bFatalError`, it needs a reset first.
+        if session_is_fatal(unsafe { nv_rs_pci_gpu_id(pci) }) {
+            return Err(status_errno(gsp_transport::NV_ERR_RESET_REQUIRED));
+        }
         return Ok(());
     }
 
@@ -1862,7 +1927,9 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                             reg_save_area: [0; 8],
                             queue,
                         };
-                        let _ = session.engine.rpc_call(
+                        // A non-fatal SET_REGISTRY failure is tolerated as before; a fatal
+                        // GSP event during it means the session must not be kept.
+                        let reg = session.engine.rpc_call(
                             &mut host,
                             &mut ws.cmdq,
                             &mut ws.msgq,
@@ -1872,6 +1939,12 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                             &mut ws.rx_payload,
                             0,
                         );
+                        drop(host);
+                        if session.engine.fatal {
+                            let status = reg.err().unwrap_or(gsp_transport::NV_ERR_RESET_REQUIRED);
+                            session.teardown();
+                            return Err(status_errno(status));
+                        }
                     }
                 }
             }
@@ -2048,6 +2121,7 @@ mod tests {
             offset: 0,
             length: 0x10000,
             flags: 0,
+            kind_override: 0,
             dma_offset: 0,
         };
         let mut mdma_reply = [0u8; MAP_MEMORY_DMA_PAYLOAD_BYTES];

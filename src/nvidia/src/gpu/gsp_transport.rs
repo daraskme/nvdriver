@@ -429,6 +429,8 @@ pub struct InitDoneSummary {
     pub sequencer_cmds_executed: u32,
     pub nocat_records_seen: u32,
     pub last_nocat: Option<GspPostNocatRecord>,
+    /// `rpc_init_done_v17_00.bIsD3Hot` (595 only; the 580 payload is an unused `NvU32`).
+    pub d3_hot: Option<bool>,
 }
 
 /// Polls the GSP status queue for `GSP_INIT_DONE` (`0x1001`) matching `_nv041450rm`
@@ -454,8 +456,57 @@ pub fn wait_for_rm_init_done<H: SequencerHost>(
     )
 }
 
+/// `NV_ERR_RESET_REQUIRED`: what 595 `_kgspRpcSanityCheck` returns for every RPC once
+/// GSP-RM has reported a fatal event (`bFatalError`).
+pub const NV_ERR_RESET_REQUIRED: NvStatus = NvStatus(0x62);
+
+/// What CPU-RM does with an inbound GSP event, per ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GspEventAction {
+    /// Run the `GSP_RUN_CPU_SEQUENCER` command stream (580/620).
+    RunSequencer,
+    /// Record a `GSP_POST_NOCAT_RECORD`.
+    NocatRecord,
+    /// `GSP_INIT_DONE`: the boot handshake is complete.
+    InitDone,
+    /// Log and drop, like the `default:` case of the release's event dispatcher.
+    Ignore,
+    /// Stop: the GPU needs a reset, or the event needs handling nvdriver has not ported.
+    /// No further RPC may be sent.
+    Fatal(NvStatus),
+}
+
+/// Classifies `function` (an `NV_VGPU_MSG_EVENT_*` ID) for `abi`.
+///
+/// 595.99.02 (`kernel_gsp.c` `_kgspProcessRpcEvent`) no longer dispatches
+/// `GSP_RUN_CPU_SEQUENCER`: it falls into `default:` ("Unexpected RPC event") and is ignored.
+/// 595 instead handles `GSP_LOAD_EXEC_GENERIC_BOOTLOADER` / `GSP_LOAD_EXEC_HS_BINARY`
+/// (`_kgspRpcLoadAndExecute*`), which nvdriver has not ported, so those fail closed with
+/// `NOT_SUPPORTED`. `PMU_HALTED` and `FORCED_DRIVER_SHUTDOWN` set `bFatalError`, after which
+/// 595 refuses every RPC with `NV_ERR_RESET_REQUIRED`.
+pub const fn classify_gsp_event(abi: GspAbiVersion, function: u32) -> GspEventAction {
+    use crate::gpu::gsp_rpc::event::r595;
+    match function {
+        event::GSP_INIT_DONE => GspEventAction::InitDone,
+        event::GSP_POST_NOCAT_RECORD => GspEventAction::NocatRecord,
+        event::GSP_RUN_CPU_SEQUENCER => match abi {
+            GspAbiVersion::R595 => GspEventAction::Ignore,
+            GspAbiVersion::R580 | GspAbiVersion::R620 => GspEventAction::RunSequencer,
+        },
+        r595::GSP_LOAD_EXEC_GENERIC_BOOTLOADER | r595::GSP_LOAD_EXEC_HS_BINARY
+            if matches!(abi, GspAbiVersion::R595) =>
+        {
+            GspEventAction::Fatal(NvStatus::NOT_SUPPORTED)
+        }
+        r595::PMU_HALTED | r595::FORCED_DRIVER_SHUTDOWN if matches!(abi, GspAbiVersion::R595) => {
+            GspEventAction::Fatal(NV_ERR_RESET_REQUIRED)
+        }
+        _ => GspEventAction::Ignore,
+    }
+}
+
 /// ABI-aware variant of [`wait_for_rm_init_done`]: selects R620 MCTP/NVDM or R580 legacy
-/// receive framing according to `abi`.
+/// receive framing according to `abi`, and handles events per [`classify_gsp_event`].
 #[inline(never)]
 pub fn wait_for_rm_init_done_with_abi<H: SequencerHost>(
     host: &mut H,
@@ -472,41 +523,130 @@ pub fn wait_for_rm_init_done_with_abi<H: SequencerHost>(
     let polls = max_polls.max(1);
     let pstart = match abi {
         GspAbiVersion::R620 => MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES,
-        GspAbiVersion::R580 => MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES,
+        GspAbiVersion::R580 | GspAbiVersion::R595 => MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES,
     };
     for _ in 0..polls {
+        // recv_rpc advances `indices.phase` on any GSP_INIT_DONE; an R595 one that is not the
+        // awaited sequence-0 message must not move the boot forward.
+        let phase_before = indices.phase;
         let received = match abi {
             GspAbiVersion::R620 => recv_rpc_620(host, indices, queue_id, msgq_ring, scratch)?
                 .map(|(_, rpc, plen)| (rpc, plen)),
-            GspAbiVersion::R580 => recv_rpc(host, indices, queue_id, msgq_ring, scratch)?
-                .map(|(_, rpc, plen)| (rpc, plen)),
+            GspAbiVersion::R580 | GspAbiVersion::R595 => {
+                recv_rpc(host, indices, queue_id, msgq_ring, scratch)?
+                    .map(|(_, rpc, plen)| (rpc, plen))
+            }
         };
         match received {
-            Some((rpc, plen)) => {
-                if rpc.function == event::GSP_RUN_CPU_SEQUENCER {
+            Some((rpc, plen)) => match classify_gsp_event(abi, rpc.function) {
+                GspEventAction::RunSequencer => {
                     let ran =
                         dispatch_sequencer_event(host, &rpc, &scratch[pstart..pstart + plen])?;
                     sequencer_cmds_executed = sequencer_cmds_executed.saturating_add(ran);
-                } else if rpc.function == event::GSP_POST_NOCAT_RECORD {
+                }
+                GspEventAction::NocatRecord => {
                     if let Ok(rec) = GspPostNocatRecord::decode(&scratch[pstart..pstart + plen]) {
                         last_nocat = Some(rec);
                     }
                     nocat_records_seen = nocat_records_seen.saturating_add(1);
-                } else if rpc.function == event::GSP_INIT_DONE {
+                }
+                GspEventAction::InitDone => {
+                    // 595 waits with `rpcRecvPoll(INIT_DONE, sequence 0)`: an INIT_DONE with
+                    // another sequence is not the one it waits for and goes to the event
+                    // handler, which ignores it.
+                    if abi == GspAbiVersion::R595 && rpc.sequence != 0 {
+                        indices.phase = phase_before;
+                        continue;
+                    }
                     if rpc.rpc_result != 0 {
                         return Err(NvStatus(rpc.rpc_result));
                     }
+                    let d3_hot = if abi == GspAbiVersion::R595 {
+                        // rpc_init_done_v17_00 { NvBool bIsD3Hot; }
+                        if plen < 1 {
+                            return Err(NvStatus::INVALID_ARGUMENT);
+                        }
+                        Some(scratch[pstart] != 0)
+                    } else {
+                        None
+                    };
                     return Ok(InitDoneSummary {
                         sequencer_cmds_executed,
                         nocat_records_seen,
                         last_nocat,
+                        d3_hot,
                     });
                 }
-            }
+                GspEventAction::Fatal(status) => return Err(status),
+                GspEventAction::Ignore => {}
+            },
             None => host.delay_us(10),
         }
     }
     Err(NvStatus(0x65)) // NV_ERR_TIMEOUT
+}
+
+/// Counters for events consumed outside a reply wait.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GspEventStats {
+    pub sequencer_cmds_executed: u32,
+    pub nocat_records_seen: u32,
+    pub last_nocat: Option<GspPostNocatRecord>,
+}
+
+/// Consumes every message already waiting in the status queue before a new RPC is sent,
+/// handling events per [`classify_gsp_event`], so a fatal event that arrived while idle
+/// stops the next RPC instead of being found only after it went out (595 processes events
+/// from its interrupt bottom half, serialised with RPC sends). A non-event message here is a
+/// stale reply to an earlier RPC and is dropped, as 595's event handler logs and ignores it.
+///
+/// Returns `Ok(Some(status))` for a fatal event and `Ok(None)` when the queue is empty.
+#[allow(clippy::too_many_arguments)]
+pub fn drain_pending_gsp_events<H: SequencerHost>(
+    host: &mut H,
+    indices: &mut RingIndices,
+    queue_id: u32,
+    msgq_ring: &mut [u8],
+    scratch: &mut [u8],
+    abi: GspAbiVersion,
+    max_messages: u32,
+    stats: &mut GspEventStats,
+) -> Result<Option<NvStatus>, NvStatus> {
+    let pstart = match abi {
+        GspAbiVersion::R620 => MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES,
+        GspAbiVersion::R580 | GspAbiVersion::R595 => MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES,
+    };
+    for _ in 0..max_messages {
+        let received = match abi {
+            GspAbiVersion::R620 => recv_rpc_620(host, indices, queue_id, msgq_ring, scratch)?
+                .map(|(_, rpc, plen)| (rpc, plen)),
+            GspAbiVersion::R580 | GspAbiVersion::R595 => {
+                recv_rpc(host, indices, queue_id, msgq_ring, scratch)?
+                    .map(|(_, rpc, plen)| (rpc, plen))
+            }
+        };
+        let Some((rpc, plen)) = received else {
+            return Ok(None);
+        };
+        if rpc.function < event::FIRST_EVENT {
+            continue;
+        }
+        match classify_gsp_event(abi, rpc.function) {
+            GspEventAction::RunSequencer => {
+                let ran = dispatch_sequencer_event(host, &rpc, &scratch[pstart..pstart + plen])?;
+                stats.sequencer_cmds_executed = stats.sequencer_cmds_executed.saturating_add(ran);
+            }
+            GspEventAction::NocatRecord => {
+                if let Ok(rec) = GspPostNocatRecord::decode(&scratch[pstart..pstart + plen]) {
+                    stats.last_nocat = Some(rec);
+                }
+                stats.nocat_records_seen = stats.nocat_records_seen.saturating_add(1);
+            }
+            GspEventAction::Fatal(status) => return Ok(Some(status)),
+            GspEventAction::InitDone | GspEventAction::Ignore => {}
+        }
+    }
+    Ok(None)
 }
 
 /// Dispatches an inbound `GSP_RUN_CPU_SEQUENCER` (`0x1002`) payload (`0x28`-byte
@@ -742,6 +882,9 @@ pub struct GspBootOutcome {
     pub indices: RingIndices,
     pub sequencer_cmds_executed: u32,
     pub init_done_received: bool,
+    /// `GSP_INIT_DONE`'s `bIsD3Hot` (R595 only). nvdriver has no GC6/GCOFF power-transition
+    /// state to store it in yet; it is carried here for that.
+    pub d3_hot: Option<bool>,
 }
 
 /// Validates the GSP-RM ELF64 image (`.fwversion == "580.178.04"`, `.fwimage`, per-chip
@@ -928,7 +1071,7 @@ pub fn execute_gsp_boot_with_abi<H: SequencerHost>(
                 payload,
                 0,
             ),
-            GspAbiVersion::R580 => send_rpc(
+            GspAbiVersion::R580 | GspAbiVersion::R595 => send_rpc(
                 host,
                 indices,
                 PRIMARY_QUEUE_ID,
@@ -974,6 +1117,7 @@ pub fn execute_gsp_boot_with_abi<H: SequencerHost>(
     )?;
     let sequencer_cmds_executed = summary.sequencer_cmds_executed;
     let init_done_received = true;
+    let d3_hot = summary.d3_hot;
     if indices.phase != BootPhase::InitDoneReceived {
         return Err(NvStatus(0x65)); // NV_ERR_TIMEOUT
     }
@@ -1004,6 +1148,7 @@ pub fn execute_gsp_boot_with_abi<H: SequencerHost>(
         indices,
         sequencer_cmds_executed,
         init_done_received,
+        d3_hot,
     })
 }
 
@@ -1215,9 +1360,233 @@ mod tests {
 
     #[test]
     fn full_gsp_boot_uses_split_cpu_and_dma_queues() {
+        full_legacy_gsp_boot(b"580.178.04\0", GspAbiVersion::R580);
+    }
+
+    /// 595.99.02 keeps the legacy `GSP_MSG_QUEUE_ELEMENT` framing, so the boot must reach
+    /// `GSP_INIT_DONE` with a 595 container and an R595 plan. 595 CPU-RM no longer runs
+    /// `GSP_RUN_CPU_SEQUENCER` (it is an "unexpected event"), so the queued sequencer stream
+    /// must be consumed but not executed.
+    #[test]
+    fn full_gsp_boot_r595_uses_legacy_framing() {
+        full_legacy_gsp_boot(b"595.99.02\0", GspAbiVersion::R595);
+    }
+
+    #[test]
+    fn gsp_events_are_classified_per_abi() {
+        use crate::gpu::gsp_rpc::event::{r580, r595};
+        use GspEventAction::*;
+        for abi in [
+            GspAbiVersion::R580,
+            GspAbiVersion::R595,
+            GspAbiVersion::R620,
+        ] {
+            assert_eq!(classify_gsp_event(abi, event::GSP_INIT_DONE), InitDone);
+            assert_eq!(
+                classify_gsp_event(abi, event::GSP_POST_NOCAT_RECORD),
+                NocatRecord
+            );
+            assert_eq!(classify_gsp_event(abi, event::UCODE_LIBOS_PRINT), Ignore);
+        }
+        assert_eq!(
+            classify_gsp_event(GspAbiVersion::R580, event::GSP_RUN_CPU_SEQUENCER),
+            RunSequencer
+        );
+        assert_eq!(
+            classify_gsp_event(GspAbiVersion::R595, event::GSP_RUN_CPU_SEQUENCER),
+            Ignore
+        );
+        for ev in [
+            r595::GSP_LOAD_EXEC_GENERIC_BOOTLOADER,
+            r595::GSP_LOAD_EXEC_HS_BINARY,
+        ] {
+            assert_eq!(
+                classify_gsp_event(GspAbiVersion::R595, ev),
+                Fatal(NvStatus::NOT_SUPPORTED)
+            );
+        }
+        for ev in [r595::PMU_HALTED, r595::FORCED_DRIVER_SHUTDOWN] {
+            assert_eq!(
+                classify_gsp_event(GspAbiVersion::R595, ev),
+                Fatal(NV_ERR_RESET_REQUIRED)
+            );
+        }
+        // 0x1023 is a harmless notification in 580 but a bugcheck request in 595; neither is
+        // fatal to the event loop (595 only logs TRIGGER_BUGCHECK handling failures).
+        assert_eq!(
+            classify_gsp_event(
+                GspAbiVersion::R580,
+                r580::NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE
+            ),
+            Ignore
+        );
+        // R580/R620 behaviour for IDs 595 made fatal is unchanged.
+        assert_eq!(
+            classify_gsp_event(GspAbiVersion::R580, r595::PMU_HALTED),
+            Ignore
+        );
+    }
+
+    /// Queues `(function, rpc sequence, payload)` messages on a fresh legacy msgq.
+    fn legacy_msgq(msgs: &[(u32, u32, &[u8])]) -> (MockGspBar0, std::vec::Vec<u8>) {
+        const RING_PAGES: u32 = 8;
+        let mut io = MockGspBar0::new();
+        let mut msgq = vec![0u8; RING_PAGES as usize * MSG_PAGE_BYTES];
+        for (i, &(function, seq, payload)) in msgs.iter().enumerate() {
+            let mut rpc = RpcHeader::request(function, payload.len() as u32, seq, 0);
+            rpc.rpc_result = 0;
+            let off = i * MSG_PAGE_BYTES;
+            pack_message(
+                &mut msgq[off..off + MSG_PAGE_BYTES],
+                i as u32,
+                &rpc,
+                payload,
+            )
+            .unwrap();
+        }
+        io.regs.insert(msgq_head_reg(0).unwrap(), msgs.len() as u32);
+        (io, msgq)
+    }
+
+    fn r595_wait(msgs: &[(u32, u32, &[u8])]) -> Result<InitDoneSummary, NvStatus> {
+        let (mut io, mut msgq) = legacy_msgq(msgs);
+        let mut scratch = vec![0u8; MSG_PAGE_BYTES];
+        let mut indices = RingIndices::new(8);
+        wait_for_rm_init_done_with_abi(
+            &mut io,
+            &mut indices,
+            0,
+            &mut msgq,
+            &mut scratch,
+            8,
+            GspAbiVersion::R595,
+        )
+    }
+
+    #[test]
+    fn r595_init_done_needs_sequence_0_and_reports_d3_hot() {
+        let done = event::GSP_INIT_DONE;
+        assert_eq!(r595_wait(&[(done, 0, &[1])]).unwrap().d3_hot, Some(true));
+        assert_eq!(r595_wait(&[(done, 0, &[0])]).unwrap().d3_hot, Some(false));
+        // An INIT_DONE with another RPC sequence is not the awaited one: ignored, then the
+        // real one completes the wait.
+        let s = r595_wait(&[(done, 3, &[1]), (done, 0, &[0])]).unwrap();
+        assert_eq!(s.d3_hot, Some(false));
+        // Only a wrong-sequence INIT_DONE: the wait times out, and the boot phase stays put.
+        let (mut io, mut msgq) = legacy_msgq(&[(done, 3, &[1])]);
+        let mut scratch = vec![0u8; MSG_PAGE_BYTES];
+        let mut indices = RingIndices::new(8);
+        let before = indices.phase;
+        assert_eq!(
+            wait_for_rm_init_done_with_abi(
+                &mut io,
+                &mut indices,
+                0,
+                &mut msgq,
+                &mut scratch,
+                8,
+                GspAbiVersion::R595,
+            ),
+            Err(NvStatus(0x65))
+        );
+        assert_eq!(indices.phase, before);
+        // rpc_init_done_v17_00 carries bIsD3Hot; an empty payload is malformed.
+        assert_eq!(
+            r595_wait(&[(done, 0, &[])]),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+    }
+
+    #[test]
+    fn pending_events_are_drained_before_the_next_rpc() {
+        use crate::gpu::gsp_rpc::event::r595;
+        let drain = |abi, msgs: &[(u32, u32, &[u8])]| {
+            let (mut io, mut msgq) = legacy_msgq(msgs);
+            let mut scratch = vec![0u8; MSG_PAGE_BYTES];
+            let mut indices = RingIndices::new(8);
+            let mut stats = GspEventStats::default();
+            let r = drain_pending_gsp_events(
+                &mut io,
+                &mut indices,
+                0,
+                &mut msgq,
+                &mut scratch,
+                abi,
+                8,
+                &mut stats,
+            );
+            (r, stats, indices)
+        };
+        // Empty queue: nothing to do.
+        let (r, _, _) = drain(GspAbiVersion::R595, &[]);
+        assert_eq!(r, Ok(None));
+        // A forced shutdown that arrived while idle is reported (and consumed) before the send;
+        // a stale reply and a log print ahead of it are dropped.
+        let (r, _, idx) = drain(
+            GspAbiVersion::R595,
+            &[
+                (func::GSP_RM_CONTROL, 7, &[]),
+                (event::UCODE_LIBOS_PRINT, 0, &[]),
+                (r595::FORCED_DRIVER_SHUTDOWN, 0, &[]),
+            ],
+        );
+        assert_eq!(r, Ok(Some(NV_ERR_RESET_REQUIRED)));
+        assert_eq!(idx.rx_tail, 3);
+        // 0x1025 is not an event 580 knows, so it is ignored there.
+        let (r, _, _) = drain(
+            GspAbiVersion::R580,
+            &[(r595::FORCED_DRIVER_SHUTDOWN, 0, &[])],
+        );
+        assert_eq!(r, Ok(None));
+    }
+
+    /// An R595 boot that receives an event nvdriver cannot service stops with that status
+    /// instead of waiting for a `GSP_INIT_DONE` that will never come.
+    #[test]
+    fn r595_boot_fails_closed_on_unported_or_fatal_events() {
+        use crate::gpu::gsp_rpc::event::r595;
+        for (ev, want) in [
+            (
+                r595::GSP_LOAD_EXEC_GENERIC_BOOTLOADER,
+                NvStatus::NOT_SUPPORTED,
+            ),
+            (r595::PMU_HALTED, NV_ERR_RESET_REQUIRED),
+        ] {
+            const RING_PAGES: u32 = 8;
+            let mut io = MockGspBar0::new();
+            let mut msgq = vec![0u8; RING_PAGES as usize * MSG_PAGE_BYTES];
+            let mut scratch = vec![0u8; MSG_PAGE_BYTES];
+            let mut indices = RingIndices::new(RING_PAGES);
+            let mut rpc = RpcHeader::request(ev, 0, 0, 0);
+            rpc.rpc_result = 0;
+            let (len, _) = pack_message(&mut msgq[..MSG_PAGE_BYTES], 0, &rpc, &[]).unwrap();
+            assert!(len <= MSG_PAGE_BYTES);
+            io.regs.insert(msgq_head_reg(0).unwrap(), 1);
+            assert_eq!(
+                wait_for_rm_init_done_with_abi(
+                    &mut io,
+                    &mut indices,
+                    0,
+                    &mut msgq,
+                    &mut scratch,
+                    4,
+                    GspAbiVersion::R595,
+                ),
+                Err(want)
+            );
+        }
+    }
+
+    fn full_legacy_gsp_boot(fw_version: &[u8], abi: GspAbiVersion) {
+        // 580 runs the queued GSP_RUN_CPU_SEQUENCER stream (one REG_WRITE); 595 ignores it.
+        let expected_seq_cmds = match abi {
+            GspAbiVersion::R595 => 0,
+            _ => 1,
+        };
+        use crate::gpu::gsp_rpc::MCTP_MAGIC;
         const RING_PAGES: u32 = 8;
         let boot_id = BootId::from_pmc_boot(0x1620_00a1, 0x1620_0000);
-        let elf = build_sim_gsp_elf(b"580.178.04\0", ".fwsignature_tu10x", 0x1_0000);
+        let elf = build_sim_gsp_elf(fw_version, ".fwsignature_tu10x", 0x1_0000);
         let mut host = SplitQueueHost::new(RING_PAGES);
         let mut cmdq = vec![0u8; (RING_PAGES as usize) * MSG_PAGE_BYTES];
         let mut msgq = vec![0u8; (RING_PAGES as usize) * MSG_PAGE_BYTES];
@@ -1239,10 +1608,16 @@ mod tests {
         let (len, _) = pack_message(&mut frame, 0, &rpc, &seq_payload).unwrap();
         gsp_head =
             write_ring_pages(&mut host.msgq_dma, RING_PAGES, gsp_head, &frame[..len]).unwrap();
-        let mut rpc = RpcHeader::request(event::GSP_INIT_DONE, 0, 1, 0);
+        // 595 waits for INIT_DONE with RPC sequence 0 and reads `bIsD3Hot` from its payload.
+        let (init_seq, init_payload): (u32, &[u8]) = match abi {
+            GspAbiVersion::R595 => (0, &[1]),
+            _ => (1, &[]),
+        };
+        let mut rpc =
+            RpcHeader::request(event::GSP_INIT_DONE, init_payload.len() as u32, init_seq, 0);
         rpc.rpc_result = 0;
         rpc.rpc_result_private = 0;
-        let (len, _) = pack_message(&mut frame, 1, &rpc, &[]).unwrap();
+        let (len, _) = pack_message(&mut frame, 1, &rpc, init_payload).unwrap();
         gsp_head =
             write_ring_pages(&mut host.msgq_dma, RING_PAGES, gsp_head, &frame[..len]).unwrap();
         host.regs.insert(msgq_head_reg(0).unwrap(), gsp_head);
@@ -1261,8 +1636,8 @@ mod tests {
             max_poll_iters: 16,
             confidential_compute: false,
         };
-        let plan = prepare_gsp_boot(&elf, &cfg, &mut wpr_meta, GspAbiVersion::R580)
-            .expect("split-queue plan");
+        let plan = prepare_gsp_boot(&elf, &cfg, &mut wpr_meta, abi).expect("split-queue plan");
+        assert_eq!(plan.abi, abi);
         let outcome = match execute_gsp_boot(
             &mut host,
             plan,
@@ -1280,12 +1655,21 @@ mod tests {
 
         assert!(outcome.init_done_received);
         assert_eq!(outcome.indices.phase, BootPhase::Ready);
-        assert_eq!(outcome.sequencer_cmds_executed, 1);
+        assert_eq!(outcome.sequencer_cmds_executed, expected_seq_cmds);
         assert_eq!(host.publishes, 4);
         assert_eq!(host.published_head_writes, 4);
         assert_eq!(host.head_writes, 5); // execute_gsp_boot resets the head once.
         assert!(host.refreshes >= 2);
         assert_ne!(host.cmdq_dma, vec![0u8; host.cmdq_dma.len()]);
+        // Legacy framing: no cmdq page starts with the 620 MCTP header.
+        for page in 0..outcome.indices.tx_head as usize {
+            let off = page * MSG_PAGE_BYTES;
+            let first = u32::from_le_bytes(host.cmdq_dma[off..off + 4].try_into().unwrap());
+            assert_ne!(
+                first, MCTP_MAGIC,
+                "cmdq page {page} must use legacy framing"
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1599,9 +1983,26 @@ mod tests {
             boot_payload_sizes(&elf_620_73, boot_id, false, GspAbiVersion::R580),
             Err(NvStatus(0x25))
         );
-        // A release we know nothing about is still rejected under either ABI.
-        let elf_unknown = build_sim_gsp_elf(b"550.000.00\0", ".fwsignature_tu10x", 0x2000);
+        // A 595.99.02 container loads only in an R595 session.
+        let elf_595 = build_sim_gsp_elf(b"595.99.02\0", ".fwsignature_tu10x", 0x2000);
+        assert!(boot_payload_sizes(&elf_595, boot_id, false, GspAbiVersion::R595).is_ok());
         for abi in [GspAbiVersion::R580, GspAbiVersion::R620] {
+            assert_eq!(
+                boot_payload_sizes(&elf_595, boot_id, false, abi),
+                Err(NvStatus(0x25))
+            );
+        }
+        assert_eq!(
+            boot_payload_sizes(&elf_620_73, boot_id, false, GspAbiVersion::R595),
+            Err(NvStatus(0x25))
+        );
+        // A release we know nothing about is still rejected under every ABI.
+        let elf_unknown = build_sim_gsp_elf(b"550.000.00\0", ".fwsignature_tu10x", 0x2000);
+        for abi in [
+            GspAbiVersion::R580,
+            GspAbiVersion::R595,
+            GspAbiVersion::R620,
+        ] {
             assert_eq!(
                 boot_payload_sizes(&elf_unknown, boot_id, false, abi),
                 Err(NvStatus(0x25))

@@ -52,12 +52,19 @@ pub const fn msgq_head_reg(queue_id: u32) -> Option<u32> {
     }
 }
 
-/// GSP-RM wire protocol ABI version (`R580` = 580.178.04 legacy 0x30 XOR-checksum framing;
-/// `R620` = 620.70.06 MCTP + NVDM + GMCAPI framing from `message_queue_priv.h`).
+/// GSP-RM wire protocol ABI version (`R580` = 580.178.04 and `R595` = 595.99.02 legacy 0x30
+/// XOR-checksum framing; `R620` = 620.70.06 MCTP + NVDM + GMCAPI framing from
+/// `message_queue_priv.h`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GspAbiVersion {
     /// NVIDIA 580.178.04 (`0x30`-byte `GSP_MSG_QUEUE_ELEMENT` with XOR-fold checksum).
     R580,
+    /// NVIDIA 595.99.02. Same message-queue framing as R580: the element header, RPC header and
+    /// queue sizes are unchanged (595 `message_queue_cpu.c` sets them to the 580 constants at
+    /// runtime). The payloads differ: `GspSystemInfo` (0x3b0), `GspStaticConfigInfo` (0x638),
+    /// `MESSAGE_QUEUE_INIT_ARGUMENTS` (0x40), `GSP_ARGUMENTS_CACHED` (0x88), and events from
+    /// 0x1023 up (see [`event::r595`]).
+    R595,
     /// NVIDIA 620.70.06 (MCTP + NVDM transport header, optional 16B CC AEAD tag, GMCAPI + vGPU RPC).
     R620,
 }
@@ -66,16 +73,23 @@ pub enum GspAbiVersion {
 pub const DEFAULT_GSP_ABI: GspAbiVersion = GspAbiVersion::R620;
 
 impl GspAbiVersion {
-    /// Parses the `gsp_abi` module parameter, which takes only `580` or `620`.
+    /// Parses the `gsp_abi` module parameter, which takes only `580`, `595` or `620`.
     ///
     /// Anything else is rejected rather than coerced: the value selects how bytes
     /// are framed on the GSP queues, so a typo must not silently switch protocols.
     pub const fn from_module_param(value: u32) -> Option<Self> {
         match value {
             580 => Some(Self::R580),
+            595 => Some(Self::R595),
             620 => Some(Self::R620),
             _ => None,
         }
+    }
+
+    /// `true` for the MCTP/NVDM-framed queues (R620), `false` for the legacy
+    /// `GSP_MSG_QUEUE_ELEMENT` framing (R580, R595).
+    pub const fn uses_mctp(self) -> bool {
+        matches!(self, Self::R620)
     }
 }
 
@@ -184,7 +198,11 @@ pub mod func {
     pub const NUM_FUNCTIONS_620: u32 = 233;
 }
 
-/// Exact 580.178.04 & 620.70.06 `NV_VGPU_MSG_EVENT_*` IDs (`rpc_global_enums.h`).
+/// `NV_VGPU_MSG_EVENT_*` IDs (`rpc_global_enums.h`). IDs up to `RECOVERY_ACTION` (0x1022) are
+/// the same in 580.178.04, 595.99.02 and 620.70.06. From 0x1023 up they differ per release:
+/// the top-level constants below are the 595/620 numbering, and [`event::r580`] /
+/// [`event::r595`] give each release's own table. (0x1023 is `TRIGGER_BUGCHECK` in 595/620
+/// but `NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE` in 580.)
 pub mod event {
     pub const FIRST_EVENT: u32 = 0x1000;
     pub const GSP_INIT_DONE: u32 = 0x1001;
@@ -212,6 +230,33 @@ pub mod event {
     pub const GPU_GFM_STATE_CHANGE: u32 = 0x102c;
     pub const NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE: u32 = 0x102d;
     pub const NUM_EVENTS_620: u32 = 0x102e;
+
+    /// 580.178.04 events from 0x1023 up.
+    pub mod r580 {
+        pub const NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE: u32 = 0x1023;
+        pub const NUM_EVENTS: u32 = 0x1024;
+    }
+
+    /// 595.99.02 events from 0x1023 up (`rpc_global_enums.h`).
+    pub mod r595 {
+        pub const TRIGGER_BUGCHECK: u32 = 0x1023;
+        pub const BIND_BAR2: u32 = 0x1024;
+        pub const FORCED_DRIVER_SHUTDOWN: u32 = 0x1025;
+        pub const GSP_LOAD_EXEC_GENERIC_BOOTLOADER: u32 = 0x1026;
+        pub const GSP_LOAD_EXEC_HS_BINARY: u32 = 0x1027;
+        pub const UPDATE_GRID_DISPLAYLESS_PARAMS: u32 = 0x1028;
+        pub const PMU_HALTED: u32 = 0x1029;
+        pub const NUM_EVENTS: u32 = 0x102a;
+    }
+
+    /// One past the last event ID `abi`'s GSP-RM can send.
+    pub const fn num_events(abi: super::GspAbiVersion) -> u32 {
+        match abi {
+            super::GspAbiVersion::R580 => r580::NUM_EVENTS,
+            super::GspAbiVersion::R595 => r595::NUM_EVENTS,
+            super::GspAbiVersion::R620 => NUM_EVENTS_620,
+        }
+    }
 }
 
 /// GSP-RM boot RPC phase progression (`GSP_SET_SYSTEM_INFO` -> `SET_REGISTRY` ->
@@ -913,6 +958,22 @@ pub const GSP_SET_SYSTEM_INFO_BYTES: usize = 0x3a8;
 pub const GSP_SYSTEM_INFO_ACPI_OFFSET: usize = 0xa0;
 /// `sizeof(ACPI_METHOD_DATA)` (580.178.04, compiler-measured); it ends exactly at `+0x344`.
 pub const GSP_SYSTEM_INFO_ACPI_BYTES: usize = 0x2a4;
+/// `sizeof(GspSystemInfo)` in 595.99.02: the 580 layout plus `pciePowerControlValue`,
+/// `bPciePowerControlPresent` and `pf0DeviceControl2Reg` at the end.
+pub const GSP_SET_SYSTEM_INFO_BYTES_595: usize = 0x3b0;
+/// `sizeof(GSP_ARGUMENTS_CACHED)` (libos init args): 580.178.04 and 595.99.02.
+pub const GSP_ARGUMENTS_CACHED_BYTES_580: usize = 0x58;
+pub const GSP_ARGUMENTS_CACHED_BYTES_595: usize = 0x88;
+/// `sizeof(GspStaticConfigInfo)` (`GET_GSP_STATIC_INFO` reply): 580.178.04 and 595.99.02.
+pub const GSP_STATIC_INFO_BYTES_580: usize = 0x700;
+pub const GSP_STATIC_INFO_BYTES_595: usize = 0x638;
+/// `GspStaticConfigInfo.hInternalClient/Device/Subdevice` offsets per release.
+pub const GSP_STATIC_INFO_H_INTERNAL_CLIENT_580: usize = 0x6c0;
+pub const GSP_STATIC_INFO_H_INTERNAL_DEVICE_580: usize = 0x6c4;
+pub const GSP_STATIC_INFO_H_INTERNAL_SUBDEVICE_580: usize = 0x6c8;
+pub const GSP_STATIC_INFO_H_INTERNAL_CLIENT_595: usize = 0x600;
+pub const GSP_STATIC_INFO_H_INTERNAL_DEVICE_595: usize = 0x604;
+pub const GSP_STATIC_INFO_H_INTERNAL_SUBDEVICE_595: usize = 0x608;
 /// Minimum payload byte size of `GSP_POST_NOCAT_RECORD` (`event::GSP_POST_NOCAT_RECORD = 0x1020`, `_nv013982rm`).
 pub const GSP_POST_NOCAT_RECORD_MIN_BYTES: usize = 0xb4;
 
@@ -1040,21 +1101,41 @@ impl AllocMemoryHeader {
     }
 }
 
-/// Exact 56-byte `MAP_MEMORY_DMA` payload (`func::MAP_MEMORY_DMA = 0x0e`, `_nv054844rm` `[A]`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `MAP_MEMORY_DMA` RPC payload (`func::MAP_MEMORY_DMA = 0x0e`): 56 bytes in both versions.
+///
+/// - `NVOS46_PARAMETERS_v03_00` (580.178.04, and 595 for VGX < 0x2C05): `flags @0x20`, padding
+///   `@0x24`, `dmaOffset @0x28`, `status @0x30`.
+/// - `NVOS46_PARAMETERS_v2C_05` (595.99.02, VGX 0x2D03 selects `rpcMapMemoryDma_v2C_05`):
+///   `kindOverride` takes the former padding at `+0x24`; everything else is unchanged.
+///
+/// `kind_override` is sent only by [`Self::encode_for`] with R595. The v03_00 encoding has
+/// no room for it and drops it, as 580's `rpcMapMemoryDma_v03_00` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct MapMemoryDmaPayload {
-    pub client: u32,     // +0x00 (RPC +0x20)
-    pub device: u32,     // +0x04 (RPC +0x24)
-    pub dma: u32,        // +0x08 (RPC +0x28)
-    pub memory: u32,     // +0x0c (RPC +0x2c)
-    pub offset: u64,     // +0x10 (RPC +0x30)
-    pub length: u64,     // +0x18 (RPC +0x38)
-    pub flags: u32,      // +0x20 (RPC +0x40)
-    pub dma_offset: u64, // +0x28 (RPC +0x48, in/out)
+    pub client: u32,        // +0x00 hClient
+    pub device: u32,        // +0x04 hDevice
+    pub dma: u32,           // +0x08 hDma
+    pub memory: u32,        // +0x0c hMemory
+    pub offset: u64,        // +0x10 offset
+    pub length: u64,        // +0x18 length
+    pub flags: u32,         // +0x20 flags
+    pub kind_override: u32, // +0x24 kindOverride (v2C_05 only)
+    pub dma_offset: u64,    // +0x28 dmaOffset (in/out)
 }
 
+/// Offset of `kindOverride` in `NVOS46_PARAMETERS_v2C_05` (595.99.02, compiler-measured).
+pub const MAP_MEMORY_DMA_V2C_05_KIND_OVERRIDE: usize = 0x24;
+
 impl MapMemoryDmaPayload {
+    /// The v03_00 (580) encoding.
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
+        self.encode_for(GspAbiVersion::R580, out)
+    }
+
+    /// Encodes the `MAP_MEMORY_DMA` version `abi`'s CPU-RM sends: v2C_05 for R595, v03_00
+    /// otherwise. (R620 keeps the v03_00 encoding nvdriver used before; its selection is
+    /// not verified against 620 sources.)
+    pub fn encode_for(&self, abi: GspAbiVersion, out: &mut [u8]) -> Result<usize, Error> {
         if out.len() < MAP_MEMORY_DMA_PAYLOAD_BYTES {
             return Err(Error::BufferTooSmall);
         }
@@ -1066,11 +1147,19 @@ impl MapMemoryDmaPayload {
         wr_u64(out, 0x10, self.offset);
         wr_u64(out, 0x18, self.length);
         wr_u32(out, 0x20, self.flags);
+        if abi == GspAbiVersion::R595 {
+            wr_u32(out, MAP_MEMORY_DMA_V2C_05_KIND_OVERRIDE, self.kind_override);
+        }
         wr_u64(out, 0x28, self.dma_offset);
         Ok(MAP_MEMORY_DMA_PAYLOAD_BYTES)
     }
 
+    /// Decodes a v03_00 (580) payload.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        Self::decode_for(GspAbiVersion::R580, bytes)
+    }
+
+    pub fn decode_for(abi: GspAbiVersion, bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() < MAP_MEMORY_DMA_PAYLOAD_BYTES {
             return Err(Error::BufferTooSmall);
         }
@@ -1082,8 +1171,109 @@ impl MapMemoryDmaPayload {
             offset: rd_u64(bytes, 0x10),
             length: rd_u64(bytes, 0x18),
             flags: rd_u32(bytes, 0x20),
+            kind_override: if abi == GspAbiVersion::R595 {
+                rd_u32(bytes, MAP_MEMORY_DMA_V2C_05_KIND_OVERRIDE)
+            } else {
+                0
+            },
             dma_offset: rd_u64(bytes, 0x28),
         })
+    }
+}
+
+/// `NV_ESC_RM_MAP_MEMORY_DMA` ioctl argument (`NVOS46_PARAMETERS`, `nvos.h`): 0x40 bytes, the
+/// same in 580.178.04 and 595.99.02. Offsets are compiler-measured (`tools/oracle_gsp_595.py`).
+pub const NVOS46_BYTES: usize = 0x40;
+pub const NVOS46_FLAGS2: usize = 0x24;
+pub const NVOS46_KIND_OVERRIDE: usize = 0x28;
+pub const NVOS46_DMA_OFFSET: usize = 0x30;
+pub const NVOS46_STATUS: usize = 0x38;
+/// `NVOS46_FLAGS_PAGE_KIND` (bit 3) = `_VIRTUAL`: take the PTE kind from the virtual memory.
+pub const NVOS46_FLAGS_PAGE_KIND_VIRTUAL: u32 = 1 << 3;
+/// `NVOS46_FLAGS_PAGE_KIND_OVERRIDE` (bit 19) = `_YES`: use `kindOverride`.
+pub const NVOS46_FLAGS_PAGE_KIND_OVERRIDE_YES: u32 = 1 << 19;
+
+/// The userspace `NVOS46_PARAMETERS` of a map-memory-DMA ioctl.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Nvos46Params {
+    pub client: u32,
+    pub device: u32,
+    pub dma: u32,
+    pub memory: u32,
+    pub offset: u64,
+    pub length: u64,
+    pub flags: u32,
+    pub flags2: u32,
+    pub kind_override: u32,
+    pub dma_offset: u64,
+}
+
+impl Nvos46Params {
+    pub fn decode(top: &[u8]) -> Result<Self, Error> {
+        if top.len() < NVOS46_BYTES {
+            return Err(Error::BufferTooSmall);
+        }
+        Ok(Self {
+            client: rd_u32(top, 0x00),
+            device: rd_u32(top, 0x04),
+            dma: rd_u32(top, 0x08),
+            memory: rd_u32(top, 0x0c),
+            offset: rd_u64(top, 0x10),
+            length: rd_u64(top, 0x18),
+            flags: rd_u32(top, 0x20),
+            flags2: rd_u32(top, NVOS46_FLAGS2),
+            kind_override: rd_u32(top, NVOS46_KIND_OVERRIDE),
+            dma_offset: rd_u64(top, NVOS46_DMA_OFFSET),
+        })
+    }
+
+    /// The RPC payload for this request under `abi`, with the PTE kind resolved the way
+    /// `virtmemMapTo` (`virtual_mem.c`) does before it calls `rpcMapMemoryDma`:
+    /// - `PAGE_KIND_OVERRIDE_YES` together with `PAGE_KIND_VIRTUAL` is `INVALID_ARGUMENT`
+    ///   (580 and 595);
+    /// - `PAGE_KIND_OVERRIDE_YES` sends `kindOverride`; neither flag sends kind 0;
+    /// - `PAGE_KIND_VIRTUAL` takes the kind from the virtual memory's descriptor. nvdriver
+    ///   does not track that, so under R595 (where v2C_05 carries the kind) it is refused
+    ///   with `NOT_SUPPORTED`. The v03_00 encoding of R580/R620 carries no kind, so there it
+    ///   is not needed.
+    ///
+    /// `flags2` is consumed by CPU-RM and not forwarded, as in NVIDIA's
+    /// `rpcMapMemoryDma_v03_00` / `_v2C_05`.
+    pub const fn rpc_payload(
+        &self,
+        abi: GspAbiVersion,
+    ) -> Result<MapMemoryDmaPayload, nv_rs_abi::NvStatus> {
+        let override_yes = self.flags & NVOS46_FLAGS_PAGE_KIND_OVERRIDE_YES != 0;
+        let virtual_kind = self.flags & NVOS46_FLAGS_PAGE_KIND_VIRTUAL != 0;
+        if override_yes && virtual_kind {
+            return Err(nv_rs_abi::NvStatus::INVALID_ARGUMENT);
+        }
+        if virtual_kind && matches!(abi, GspAbiVersion::R595) {
+            return Err(nv_rs_abi::NvStatus::NOT_SUPPORTED);
+        }
+        Ok(MapMemoryDmaPayload {
+            client: self.client,
+            device: self.device,
+            dma: self.dma,
+            memory: self.memory,
+            offset: self.offset,
+            length: self.length,
+            flags: self.flags,
+            kind_override: if override_yes { self.kind_override } else { 0 },
+            dma_offset: self.dma_offset,
+        })
+    }
+
+    /// Writes the ioctl result back: `dmaOffset` only on success, `status` always.
+    pub fn write_reply(top: &mut [u8], dma_offset: Option<u64>, status: u32) -> Result<(), Error> {
+        if top.len() < NVOS46_BYTES {
+            return Err(Error::BufferTooSmall);
+        }
+        if let Some(off) = dma_offset {
+            wr_u64(top, NVOS46_DMA_OFFSET, off);
+        }
+        wr_u32(top, NVOS46_STATUS, status);
+        Ok(())
     }
 }
 
@@ -1258,28 +1448,61 @@ pub struct GspSetSystemInfo {
     pub gsp_nocat_enabled: bool,                   // +0x3a1 bGspNocatEnabled
     pub s0ix_support: bool,                        // +0x3a2 bS0ixSupport
     pub window_channel_always_mapped: bool,        // +0x3a3 bWindowChannelAlwaysMapped
+    // 595.99.02 only (must be zero/false when encoding for R580):
+    pub pcie_power_control_value: u32, // +0x3a4 pciePowerControlValue
+    pub pcie_power_control_present: bool, // +0x3a8 bPciePowerControlPresent
+    pub pf0_device_control2_reg: u32,  // +0x3ac pf0DeviceControl2Reg
 }
 
 impl GspSetSystemInfo {
-    /// Encodes with `acpiMethodData` all zero (`bValid = 0`).
-    pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
-        self.encode_with_acpi(None, out)
+    /// Payload size for `abi`; R620's `GspSystemInfo` is not modelled (`BadVersion`).
+    pub const fn encoded_len(abi: GspAbiVersion) -> Result<usize, Error> {
+        match abi {
+            GspAbiVersion::R580 => Ok(GSP_SET_SYSTEM_INFO_BYTES),
+            GspAbiVersion::R595 => Ok(GSP_SET_SYSTEM_INFO_BYTES_595),
+            GspAbiVersion::R620 => Err(Error::BadVersion),
+        }
     }
 
-    /// Encodes with `acpi_method_data` (exactly [`GSP_SYSTEM_INFO_ACPI_BYTES`] bytes of a 580
-    /// `ACPI_METHOD_DATA`) copied verbatim to `+0xa0`, or zero when `None`.
+    /// R580 encoding with `acpiMethodData` all zero (`bValid = 0`).
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
+        self.encode_for(GspAbiVersion::R580, None, out)
+    }
+
+    /// R580 encoding with `acpi_method_data` (exactly [`GSP_SYSTEM_INFO_ACPI_BYTES`] bytes of a
+    /// 580 `ACPI_METHOD_DATA`) copied verbatim to `+0xa0`, or zero when `None`.
     pub fn encode_with_acpi(
         &self,
         acpi_method_data: Option<&[u8]>,
         out: &mut [u8],
     ) -> Result<usize, Error> {
-        if out.len() < GSP_SET_SYSTEM_INFO_BYTES {
+        self.encode_for(GspAbiVersion::R580, acpi_method_data, out)
+    }
+
+    /// Encodes the `GspSystemInfo` of `abi`. `ACPI_METHOD_DATA` is the same 0x2a4 bytes at
+    /// `+0xa0` in 580 and 595. Encoding for R580 refuses (`BadVersion`) a value in a 595-only
+    /// field, which the 580 layout has no room for.
+    pub fn encode_for(
+        &self,
+        abi: GspAbiVersion,
+        acpi_method_data: Option<&[u8]>,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        let len = Self::encoded_len(abi)?;
+        if abi == GspAbiVersion::R580
+            && (self.pcie_power_control_value != 0
+                || self.pcie_power_control_present
+                || self.pf0_device_control2_reg != 0)
+        {
+            return Err(Error::BadVersion);
+        }
+        if out.len() < len {
             return Err(Error::BufferTooSmall);
         }
         if acpi_method_data.is_some_and(|a| a.len() != GSP_SYSTEM_INFO_ACPI_BYTES) {
             return Err(Error::BadLength);
         }
-        let out = &mut out[..GSP_SET_SYSTEM_INFO_BYTES];
+        let out = &mut out[..len];
         zero_slice(out);
         if let Some(acpi) = acpi_method_data {
             copy_slice(
@@ -1340,7 +1563,12 @@ impl GspSetSystemInfo {
         out[0x3a1] = u8::from(self.gsp_nocat_enabled);
         out[0x3a2] = u8::from(self.s0ix_support);
         out[0x3a3] = u8::from(self.window_channel_always_mapped);
-        Ok(GSP_SET_SYSTEM_INFO_BYTES)
+        if abi == GspAbiVersion::R595 {
+            wr_u32(out, 0x3a4, self.pcie_power_control_value);
+            out[0x3a8] = u8::from(self.pcie_power_control_present);
+            wr_u32(out, 0x3ac, self.pf0_device_control2_reg);
+        }
+        Ok(len)
     }
 
     /// The raw `acpiMethodData` bytes of an encoded payload.
@@ -1352,10 +1580,19 @@ impl GspSetSystemInfo {
             [GSP_SYSTEM_INFO_ACPI_OFFSET..GSP_SYSTEM_INFO_ACPI_OFFSET + GSP_SYSTEM_INFO_ACPI_BYTES])
     }
 
+    /// Decodes an R580 payload.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        if bytes.len() < GSP_SET_SYSTEM_INFO_BYTES {
+        Self::decode_for(GspAbiVersion::R580, bytes)
+    }
+
+    /// Decodes the `GspSystemInfo` of `abi` (not `acpiMethodData`; see
+    /// [`Self::acpi_method_data`]).
+    pub fn decode_for(abi: GspAbiVersion, bytes: &[u8]) -> Result<Self, Error> {
+        let len = Self::encoded_len(abi)?;
+        if bytes.len() < len {
             return Err(Error::BufferTooSmall);
         }
+        let r595 = abi == GspAbiVersion::R595;
         Ok(Self {
             gpu_phys_addr: rd_u64(bytes, 0x000),
             gpu_phys_fb_addr: rd_u64(bytes, 0x008),
@@ -1409,6 +1646,222 @@ impl GspSetSystemInfo {
             gsp_nocat_enabled: bytes[0x3a1] != 0,
             s0ix_support: bytes[0x3a2] != 0,
             window_channel_always_mapped: bytes[0x3a3] != 0,
+            pcie_power_control_value: if r595 { rd_u32(bytes, 0x3a4) } else { 0 },
+            pcie_power_control_present: r595 && bytes[0x3a8] != 0,
+            pf0_device_control2_reg: if r595 { rd_u32(bytes, 0x3ac) } else { 0 },
+        })
+    }
+}
+
+/// `{ NvU64 pa; NvU64 size; }` regions inside `GSP_ARGUMENTS_CACHED`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct GspMemRegion {
+    pub pa: u64,
+    pub size: u64,
+}
+
+/// `MESSAGE_QUEUE_INIT_ARGUMENTS` (`gsp_init_args.h`). The `queue_*` fields exist only in 595
+/// (0x40 bytes; 580 is 0x20) and must be zero when encoding for R580.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct MessageQueueInitArguments {
+    pub shared_mem_phys_addr: u64,   // +0x00 sharedMemPhysAddr
+    pub page_table_entry_count: u32, // +0x08 pageTableEntryCount
+    pub cmd_queue_offset: u64,       // +0x10 cmdQueueOffset (NvLength)
+    pub stat_queue_offset: u64,      // +0x18 statQueueOffset (NvLength)
+    pub queue_element_hdr_size: u64, // +0x20 queueElementHdrSize (595)
+    pub queue_element_size_min: u64, // +0x28 queueElementSizeMin (595)
+    pub queue_element_size_max: u64, // +0x30 queueElementSizeMax (595)
+    pub queue_header_align: u32,     // +0x38 queueHeaderAlign (595)
+    pub queue_element_align: u32,    // +0x3c queueElementAlign (595)
+}
+
+impl MessageQueueInitArguments {
+    /// The values 595.99.02 `message_queue_cpu.c` (`GspMsgQueuesInit`) stores in
+    /// `MESSAGE_QUEUE_INFO` and `kernel_gsp.c` copies here: header = `offsetof(
+    /// GSP_MSG_QUEUE_ELEMENT, rpc)`, elements of 1..16 pages, header alignment 4 and element
+    /// alignment `RM_PAGE_SHIFT` (both log2).
+    pub const fn with_595_queue_params(mut self) -> Self {
+        self.queue_element_hdr_size = MSG_ELEM_HEADER_BYTES as u64;
+        self.queue_element_size_min = MSG_PAGE_BYTES as u64;
+        self.queue_element_size_max = 16 * MSG_PAGE_BYTES as u64;
+        self.queue_header_align = 4;
+        self.queue_element_align = 12;
+        self
+    }
+
+    fn has_595_fields(&self) -> bool {
+        self.queue_element_hdr_size != 0
+            || self.queue_element_size_min != 0
+            || self.queue_element_size_max != 0
+            || self.queue_header_align != 0
+            || self.queue_element_align != 0
+    }
+}
+
+/// `GSP_SR_INIT_ARGUMENTS` (`gsp_init_args.h`): 12 bytes, same in 580 and 595.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct GspSrInitArguments {
+    pub old_level: u32,         // +0x0 oldLevel
+    pub flags: u32,             // +0x4 flags
+    pub in_pm_transition: bool, // +0x8 bInPMTransition
+}
+
+/// `GSP_ARGUMENTS_CACHED` (libos init arguments, `gsp_init_args.h`), filled by NVIDIA's
+/// `kgspPopulateGspRmInitArgs` (`kernel_gsp.c`). In 595 the larger message-queue block moves
+/// every later field by 0x20, and `rmStateMonitorBufferArgs` is added at the end.
+///
+/// Checked byte-for-byte against C-built images in
+/// `testdata/gsp_arguments_cached_{580,595}.golden`. Not yet used by the live boot path, which
+/// still passes the WPR-meta address in its place (see `docs/RTX_PRO_6000_WS.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct GspArgumentsCached {
+    pub message_queue: MessageQueueInitArguments,
+    pub sr: GspSrInitArguments,
+    pub gpu_instance: u32,
+    pub dmem_stack: bool,
+    pub profiler: GspMemRegion,
+    pub sysmem_heap: GspMemRegion,
+    /// 595 only; must be zero when encoding for R580.
+    pub rm_state_monitor_buffer: GspMemRegion,
+}
+
+impl GspArgumentsCached {
+    /// Size for `abi`; R620's layout is not modelled (`BadVersion`).
+    pub const fn encoded_len(abi: GspAbiVersion) -> Result<usize, Error> {
+        match abi {
+            GspAbiVersion::R580 => Ok(GSP_ARGUMENTS_CACHED_BYTES_580),
+            GspAbiVersion::R595 => Ok(GSP_ARGUMENTS_CACHED_BYTES_595),
+            GspAbiVersion::R620 => Err(Error::BadVersion),
+        }
+    }
+
+    /// Offset of `srInitArguments`; every later field sits at a fixed distance from it.
+    const fn sr_offset(abi: GspAbiVersion) -> usize {
+        match abi {
+            GspAbiVersion::R595 => 0x40,
+            _ => 0x20,
+        }
+    }
+
+    pub fn encode_for(&self, abi: GspAbiVersion, out: &mut [u8]) -> Result<usize, Error> {
+        let len = Self::encoded_len(abi)?;
+        if abi == GspAbiVersion::R580
+            && (self.message_queue.has_595_fields()
+                || self.rm_state_monitor_buffer != GspMemRegion::default())
+        {
+            return Err(Error::BadVersion);
+        }
+        if out.len() < len {
+            return Err(Error::BufferTooSmall);
+        }
+        let out = &mut out[..len];
+        zero_slice(out);
+        let mq = &self.message_queue;
+        wr_u64(out, 0x00, mq.shared_mem_phys_addr);
+        wr_u32(out, 0x08, mq.page_table_entry_count);
+        wr_u64(out, 0x10, mq.cmd_queue_offset);
+        wr_u64(out, 0x18, mq.stat_queue_offset);
+        if abi == GspAbiVersion::R595 {
+            wr_u64(out, 0x20, mq.queue_element_hdr_size);
+            wr_u64(out, 0x28, mq.queue_element_size_min);
+            wr_u64(out, 0x30, mq.queue_element_size_max);
+            wr_u32(out, 0x38, mq.queue_header_align);
+            wr_u32(out, 0x3c, mq.queue_element_align);
+        }
+        let b = Self::sr_offset(abi);
+        wr_u32(out, b, self.sr.old_level);
+        wr_u32(out, b + 0x04, self.sr.flags);
+        out[b + 0x08] = u8::from(self.sr.in_pm_transition);
+        wr_u32(out, b + 0x0c, self.gpu_instance);
+        out[b + 0x10] = u8::from(self.dmem_stack);
+        wr_u64(out, b + 0x18, self.profiler.pa);
+        wr_u64(out, b + 0x20, self.profiler.size);
+        wr_u64(out, b + 0x28, self.sysmem_heap.pa);
+        wr_u64(out, b + 0x30, self.sysmem_heap.size);
+        if abi == GspAbiVersion::R595 {
+            wr_u64(out, b + 0x38, self.rm_state_monitor_buffer.pa);
+            wr_u64(out, b + 0x40, self.rm_state_monitor_buffer.size);
+        }
+        Ok(len)
+    }
+
+    pub fn decode_for(abi: GspAbiVersion, bytes: &[u8]) -> Result<Self, Error> {
+        let len = Self::encoded_len(abi)?;
+        if bytes.len() < len {
+            return Err(Error::BufferTooSmall);
+        }
+        let r595 = abi == GspAbiVersion::R595;
+        let b = Self::sr_offset(abi);
+        let q64 = |off| if r595 { rd_u64(bytes, off) } else { 0 };
+        let q32 = |off| if r595 { rd_u32(bytes, off) } else { 0 };
+        Ok(Self {
+            message_queue: MessageQueueInitArguments {
+                shared_mem_phys_addr: rd_u64(bytes, 0x00),
+                page_table_entry_count: rd_u32(bytes, 0x08),
+                cmd_queue_offset: rd_u64(bytes, 0x10),
+                stat_queue_offset: rd_u64(bytes, 0x18),
+                queue_element_hdr_size: q64(0x20),
+                queue_element_size_min: q64(0x28),
+                queue_element_size_max: q64(0x30),
+                queue_header_align: q32(0x38),
+                queue_element_align: q32(0x3c),
+            },
+            sr: GspSrInitArguments {
+                old_level: rd_u32(bytes, b),
+                flags: rd_u32(bytes, b + 0x04),
+                in_pm_transition: bytes[b + 0x08] != 0,
+            },
+            gpu_instance: rd_u32(bytes, b + 0x0c),
+            dmem_stack: bytes[b + 0x10] != 0,
+            profiler: GspMemRegion {
+                pa: rd_u64(bytes, b + 0x18),
+                size: rd_u64(bytes, b + 0x20),
+            },
+            sysmem_heap: GspMemRegion {
+                pa: rd_u64(bytes, b + 0x28),
+                size: rd_u64(bytes, b + 0x30),
+            },
+            rm_state_monitor_buffer: GspMemRegion {
+                pa: q64(b + 0x38),
+                size: q64(b + 0x40),
+            },
+        })
+    }
+}
+
+/// The internal RM handles GSP-RM reports in its `GET_GSP_STATIC_INFO` reply
+/// (`GspStaticConfigInfo.hInternalClient/Device/Subdevice`); their offsets moved in 595.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GspStaticInfoHandles {
+    pub h_internal_client: u32,
+    pub h_internal_device: u32,
+    pub h_internal_subdevice: u32,
+}
+
+impl GspStaticInfoHandles {
+    pub fn decode_for(abi: GspAbiVersion, static_info: &[u8]) -> Result<Self, Error> {
+        let (len, c, d, sd) = match abi {
+            GspAbiVersion::R580 => (
+                GSP_STATIC_INFO_BYTES_580,
+                GSP_STATIC_INFO_H_INTERNAL_CLIENT_580,
+                GSP_STATIC_INFO_H_INTERNAL_DEVICE_580,
+                GSP_STATIC_INFO_H_INTERNAL_SUBDEVICE_580,
+            ),
+            GspAbiVersion::R595 => (
+                GSP_STATIC_INFO_BYTES_595,
+                GSP_STATIC_INFO_H_INTERNAL_CLIENT_595,
+                GSP_STATIC_INFO_H_INTERNAL_DEVICE_595,
+                GSP_STATIC_INFO_H_INTERNAL_SUBDEVICE_595,
+            ),
+            GspAbiVersion::R620 => return Err(Error::BadVersion),
+        };
+        if static_info.len() < len {
+            return Err(Error::BufferTooSmall);
+        }
+        Ok(Self {
+            h_internal_client: rd_u32(static_info, c),
+            h_internal_device: rd_u32(static_info, d),
+            h_internal_subdevice: rd_u32(static_info, sd),
         })
     }
 }
@@ -1955,6 +2408,7 @@ mod tests {
             offset: 0x1000,
             length: 0x20000,
             flags: 0x3,
+            kind_override: 0,
             dma_offset: 0x0000_7f00_0000_0000,
         };
         let n = mdma.encode(&mut buf).unwrap();
@@ -2059,16 +2513,22 @@ mod tests {
     }
 
     #[test]
-    fn gsp_abi_module_param_accepts_580_and_620_only() {
+    fn gsp_abi_module_param_accepts_580_595_and_620_only() {
         assert_eq!(
             GspAbiVersion::from_module_param(580),
             Some(GspAbiVersion::R580)
+        );
+        assert_eq!(
+            GspAbiVersion::from_module_param(595),
+            Some(GspAbiVersion::R595)
         );
         assert_eq!(
             GspAbiVersion::from_module_param(620),
             Some(GspAbiVersion::R620)
         );
         // Everything that is not 580 used to select R620 silently.
+        assert_eq!(GspAbiVersion::from_module_param(594), None);
+        assert_eq!(GspAbiVersion::from_module_param(59_599), None);
         assert_eq!(GspAbiVersion::from_module_param(0), None);
         assert_eq!(GspAbiVersion::from_module_param(1), None);
         assert_eq!(GspAbiVersion::from_module_param(62_073), None);
@@ -2178,30 +2638,41 @@ mod tests {
             .any(|w| w == b"RMEnableEcc"));
     }
 
-    /// Golden images built from the 580.178.04 C header by `tools/oracle_gsp_595.py
-    /// --golden-write` (see `GOLDEN_*` there). Leaf `j` (declaration order, BUSINFO /
-    /// GSP_VF_INFO / GSP_PCIE_CONFIG_REG flattened, ACPI_METHOD_DATA raw) gets, in pattern `p`:
-    /// `NvBool` -> `(j >> p) & 1`; other bytes `k` -> `2+j` (p=0), `2+k` (p=1), else
-    /// `2 + ((j*13 + k*5 + p*29) % 250)`. That gives every non-padding byte a unique tuple across
-    /// the 7 images, so a field read or written at any wrong offset fails. Image 7 repeats
-    /// pattern 0 with `acpiMethodData` filled (`bValid = 1`).
-    #[test]
-    fn gsp_set_system_info_matches_580_header_golden() {
-        const PATTERNS: usize = 7;
-        static GOLDEN: &[u8] = include_bytes!("testdata/gsp_system_info_580.golden");
-        assert_eq!(GOLDEN.len(), (PATTERNS + 1) * GSP_SET_SYSTEM_INFO_BYTES);
+    // ---- Golden-image helpers: the value scheme of tools/oracle_gsp_595.py (`GOLDEN_*`). ----
+    // Leaf `j` (declaration order, nested typedefs and inline structs flattened, ACPI_METHOD_DATA
+    // raw) gets, in pattern `p`: `NvBool` -> `(j >> p) & 1`; other bytes `k` -> `2+j` (p=0),
+    // `2+k` (p=1), else `2 + ((j*13 + k*5 + p*29) % 250)`. Every scalar byte therefore has a
+    // unique tuple across the 7 pattern images, so a field read or written at any wrong offset
+    // fails. A struct with a raw member gets an 8th image: pattern 0 plus the raw blob.
+    const GOLDEN_PATTERNS: usize = 7;
 
-        fn pat<const N: usize>(j: usize, p: usize) -> [u8; N] {
-            let mut b = [0u8; N];
-            for (k, v) in b.iter_mut().enumerate() {
-                *v = match p {
-                    0 => 2 + j,
-                    1 => 2 + k,
-                    _ => 2 + ((j * 13 + k * 5 + p * 29) % 250),
-                } as u8;
-            }
-            b
+    fn gpat<const N: usize>(j: usize, p: usize) -> [u8; N] {
+        let mut b = [0u8; N];
+        for (k, v) in b.iter_mut().enumerate() {
+            *v = match p {
+                0 => 2 + j,
+                1 => 2 + k,
+                _ => 2 + ((j * 13 + k * 5 + p * 29) % 250),
+            } as u8;
         }
+        b
+    }
+    fn u8_(j: usize, p: usize) -> u8 {
+        gpat::<1>(j, p)[0]
+    }
+    fn u16_(j: usize, p: usize) -> u16 {
+        u16::from_le_bytes(gpat::<2>(j, p))
+    }
+    fn u32_(j: usize, p: usize) -> u32 {
+        u32::from_le_bytes(gpat::<4>(j, p))
+    }
+    fn u64_(j: usize, p: usize) -> u64 {
+        u64::from_le_bytes(gpat::<8>(j, p))
+    }
+    fn b(j: usize, p: usize) -> bool {
+        (j >> p) & 1 == 1
+    }
+    fn golden_acpi() -> [u8; GSP_SYSTEM_INFO_ACPI_BYTES] {
         let mut acpi = [0u8; GSP_SYSTEM_INFO_ACPI_BYTES];
         for (i, v) in acpi.iter_mut().enumerate() {
             *v = if i == 0 {
@@ -2210,112 +2681,125 @@ mod tests {
                 (((i * 7 + 3) % 251) + 1) as u8
             };
         }
-        let u8_ = |j, p| pat::<1>(j, p)[0];
-        let u16_ = |j, p| u16::from_le_bytes(pat::<2>(j, p));
-        let u32_ = |j, p| u32::from_le_bytes(pat::<4>(j, p));
-        let u64_ = |j, p| u64::from_le_bytes(pat::<8>(j, p));
-        let b = |j: usize, p: usize| (j >> p) & 1 == 1;
+        acpi
+    }
 
-        for image in 0..=PATTERNS {
-            let p = if image < PATTERNS { image } else { 0 };
-            let si = GspSetSystemInfo {
-                gpu_phys_addr: u64_(0, p),
-                gpu_phys_fb_addr: u64_(1, p),
-                gpu_phys_inst_addr: u64_(2, p),
-                gpu_phys_io_addr: u64_(3, p),
-                nv_domain_bus_device_func: u64_(4, p),
-                sim_access_buf_phys_addr: u64_(5, p),
-                notify_op_shared_surface_phys_addr: u64_(6, p),
-                pcie_atomics_op_mask: u64_(7, p),
-                console_mem_size: u64_(8, p),
-                max_user_va: u64_(9, p),
-                pci_config_mirror_base: u32_(10, p),
-                pci_config_mirror_size: u32_(11, p),
-                pci_device_id: u32_(12, p),
-                pci_sub_device_id: u32_(13, p),
-                pci_revision_id: u32_(14, p),
-                pcie_atomics_cpl_device_cap_mask: u32_(15, p),
-                oor_arch: u8_(16, p),
-                cl_pdb_properties: u64_(17, p),
-                chipset: u32_(18, p),
-                gpu_behind_bridge: b(19, p),
-                flr_supported: b(20, p),
-                b64b_bar0_supported: b(21, p),
-                mnoc_available: b(22, p),
-                chipset_l1ss_enable: u32_(23, p),
-                upstream_l0s_unsupported: b(24, p),
-                upstream_l1_unsupported: b(25, p),
-                upstream_l1_por_supported: b(26, p),
-                upstream_l1_por_mobile_only: b(27, p),
-                system_has_mux: b(28, p),
-                upstream_address_valid: u8_(29, p),
-                fhb_bus_info: GspBusInfo {
-                    device_id: u16_(30, p),
-                    vendor_id: u16_(31, p),
-                    subdevice_id: u16_(32, p),
-                    subvendor_id: u16_(33, p),
-                    revision_id: u8_(34, p),
-                },
-                chipset_id_info: GspBusInfo {
-                    device_id: u16_(35, p),
-                    vendor_id: u16_(36, p),
-                    subdevice_id: u16_(37, p),
-                    subvendor_id: u16_(38, p),
-                    revision_id: u8_(39, p),
-                },
-                hypervisor_type: u32_(40, p),
-                virtual_config_bits: u16_(41, p),
-                is_passthru: b(42, p),
-                sys_timer_offset_ns: u64_(43, p),
-                gsp_vf_info: GspVfInfo {
-                    total_vfs: u32_(44, p),
-                    first_vf_offset: u32_(45, p),
-                    first_vf_bar0_address: u64_(46, p),
-                    first_vf_bar1_address: u64_(47, p),
-                    first_vf_bar2_address: u64_(48, p),
-                    b64bit_bar0: b(49, p),
-                    b64bit_bar1: b(50, p),
-                    b64bit_bar2: b(51, p),
-                },
-                is_primary: b(52, p),
-                is_unix_hdmi_frl_compliance_enabled: b(53, p),
-                is_grid_build: b(54, p),
-                pcie_link_cap: u32_(55, p),
-                grid_build_csp: u32_(56, p),
-                preserve_video_memory_allocations: b(57, p),
-                tdr_event_supported: b(58, p),
-                feature_stretch_vblank_capable: b(59, p),
-                enable_dynamic_granularity_page_arrays: b(60, p),
-                clock_boost_supported: b(61, p),
-                host_page_size: u64_(62, p),
-                is_cmc_based_hws: b(63, p),
-                gsp_nocat_enabled: b(64, p),
-                s0ix_support: b(65, p),
-                window_channel_always_mapped: b(66, p),
-            };
-            // Image 7 is the only one encoded with an ACPI blob; images 0..7 pass `None`.
-            let acpi_in = (image == PATTERNS).then_some(&acpi[..]);
-            let mut buf = [0xa5u8; GSP_SET_SYSTEM_INFO_BYTES + 8];
-            let n = match acpi_in {
-                Some(a) => si.encode_with_acpi(Some(a), &mut buf).unwrap(),
-                None => si.encode(&mut buf).unwrap(),
-            };
-            assert_eq!(n, GSP_SET_SYSTEM_INFO_BYTES);
-            let want =
-                &GOLDEN[image * GSP_SET_SYSTEM_INFO_BYTES..(image + 1) * GSP_SET_SYSTEM_INFO_BYTES];
-            for (off, (&got, &exp)) in buf.iter().zip(want).enumerate() {
-                assert_eq!(
-                    got, exp,
-                    "image {image}: byte +{off:#x} differs from the 580 C header image"
-                );
-            }
+    /// Asserts `got` equals golden image `image` byte for byte.
+    fn assert_image(golden: &[u8], len: usize, image: usize, got: &[u8], what: &str) {
+        let want = &golden[image * len..(image + 1) * len];
+        for (off, (&g, &e)) in got[..len].iter().zip(want).enumerate() {
+            assert_eq!(
+                g, e,
+                "{what} image {image}: byte +{off:#x} differs from the C header image"
+            );
+        }
+    }
+
+    /// Leaves 0..=66 are the 580 `GspSystemInfo`; 595 appends leaves 67..=69.
+    fn system_info_pattern(p: usize, abi: GspAbiVersion) -> GspSetSystemInfo {
+        let mut si = GspSetSystemInfo {
+            gpu_phys_addr: u64_(0, p),
+            gpu_phys_fb_addr: u64_(1, p),
+            gpu_phys_inst_addr: u64_(2, p),
+            gpu_phys_io_addr: u64_(3, p),
+            nv_domain_bus_device_func: u64_(4, p),
+            sim_access_buf_phys_addr: u64_(5, p),
+            notify_op_shared_surface_phys_addr: u64_(6, p),
+            pcie_atomics_op_mask: u64_(7, p),
+            console_mem_size: u64_(8, p),
+            max_user_va: u64_(9, p),
+            pci_config_mirror_base: u32_(10, p),
+            pci_config_mirror_size: u32_(11, p),
+            pci_device_id: u32_(12, p),
+            pci_sub_device_id: u32_(13, p),
+            pci_revision_id: u32_(14, p),
+            pcie_atomics_cpl_device_cap_mask: u32_(15, p),
+            oor_arch: u8_(16, p),
+            cl_pdb_properties: u64_(17, p),
+            chipset: u32_(18, p),
+            gpu_behind_bridge: b(19, p),
+            flr_supported: b(20, p),
+            b64b_bar0_supported: b(21, p),
+            mnoc_available: b(22, p),
+            chipset_l1ss_enable: u32_(23, p),
+            upstream_l0s_unsupported: b(24, p),
+            upstream_l1_unsupported: b(25, p),
+            upstream_l1_por_supported: b(26, p),
+            upstream_l1_por_mobile_only: b(27, p),
+            system_has_mux: b(28, p),
+            upstream_address_valid: u8_(29, p),
+            fhb_bus_info: GspBusInfo {
+                device_id: u16_(30, p),
+                vendor_id: u16_(31, p),
+                subdevice_id: u16_(32, p),
+                subvendor_id: u16_(33, p),
+                revision_id: u8_(34, p),
+            },
+            chipset_id_info: GspBusInfo {
+                device_id: u16_(35, p),
+                vendor_id: u16_(36, p),
+                subdevice_id: u16_(37, p),
+                subvendor_id: u16_(38, p),
+                revision_id: u8_(39, p),
+            },
+            hypervisor_type: u32_(40, p),
+            virtual_config_bits: u16_(41, p),
+            is_passthru: b(42, p),
+            sys_timer_offset_ns: u64_(43, p),
+            gsp_vf_info: GspVfInfo {
+                total_vfs: u32_(44, p),
+                first_vf_offset: u32_(45, p),
+                first_vf_bar0_address: u64_(46, p),
+                first_vf_bar1_address: u64_(47, p),
+                first_vf_bar2_address: u64_(48, p),
+                b64bit_bar0: b(49, p),
+                b64bit_bar1: b(50, p),
+                b64bit_bar2: b(51, p),
+            },
+            is_primary: b(52, p),
+            is_unix_hdmi_frl_compliance_enabled: b(53, p),
+            is_grid_build: b(54, p),
+            pcie_link_cap: u32_(55, p),
+            grid_build_csp: u32_(56, p),
+            preserve_video_memory_allocations: b(57, p),
+            tdr_event_supported: b(58, p),
+            feature_stretch_vblank_capable: b(59, p),
+            enable_dynamic_granularity_page_arrays: b(60, p),
+            clock_boost_supported: b(61, p),
+            host_page_size: u64_(62, p),
+            is_cmc_based_hws: b(63, p),
+            gsp_nocat_enabled: b(64, p),
+            s0ix_support: b(65, p),
+            window_channel_always_mapped: b(66, p),
+            ..GspSetSystemInfo::default()
+        };
+        if abi == GspAbiVersion::R595 {
+            si.pcie_power_control_value = u32_(67, p);
+            si.pcie_power_control_present = b(68, p);
+            si.pf0_device_control2_reg = u32_(69, p);
+        }
+        si
+    }
+
+    fn check_system_info_golden(abi: GspAbiVersion, golden: &[u8]) {
+        let len = GspSetSystemInfo::encoded_len(abi).unwrap();
+        assert_eq!(golden.len(), (GOLDEN_PATTERNS + 1) * len);
+        let acpi = golden_acpi();
+        for image in 0..=GOLDEN_PATTERNS {
+            let p = if image < GOLDEN_PATTERNS { image } else { 0 };
+            let si = system_info_pattern(p, abi);
+            // Image 7 is the only one encoded with an ACPI blob.
+            let acpi_in = (image == GOLDEN_PATTERNS).then_some(&acpi[..]);
+            let mut buf = [0xa5u8; GSP_SET_SYSTEM_INFO_BYTES_595 + 8];
+            assert_eq!(si.encode_for(abi, acpi_in, &mut buf).unwrap(), len);
+            assert_image(golden, len, image, &buf, "GspSystemInfo");
             // Bytes past the payload are untouched.
-            assert!(buf[GSP_SET_SYSTEM_INFO_BYTES..].iter().all(|&x| x == 0xa5));
-            assert_eq!(GspSetSystemInfo::decode(want).unwrap(), si);
+            assert!(buf[len..].iter().all(|&x| x == 0xa5));
+            let want = &golden[image * len..(image + 1) * len];
+            assert_eq!(GspSetSystemInfo::decode_for(abi, want).unwrap(), si);
             let acpi_out = GspSetSystemInfo::acpi_method_data(want).unwrap();
             match acpi_in {
                 Some(a) => {
-                    assert_eq!(acpi_out.len(), GSP_SYSTEM_INFO_ACPI_BYTES);
                     assert_eq!(acpi_out, a);
                     assert_eq!(acpi_out[0], 1, "bValid");
                 }
@@ -2323,10 +2807,364 @@ mod tests {
             }
         }
         // A wrong-length ACPI blob is refused.
-        let mut buf = [0u8; GSP_SET_SYSTEM_INFO_BYTES];
+        let mut buf = [0u8; GSP_SET_SYSTEM_INFO_BYTES_595];
         assert_eq!(
-            GspSetSystemInfo::default().encode_with_acpi(Some(&acpi[1..]), &mut buf),
+            GspSetSystemInfo::default().encode_for(abi, Some(&acpi[1..]), &mut buf),
             Err(Error::BadLength)
+        );
+    }
+
+    #[test]
+    fn gsp_set_system_info_matches_580_header_golden() {
+        check_system_info_golden(
+            GspAbiVersion::R580,
+            include_bytes!("testdata/gsp_system_info_580.golden"),
+        );
+        // The R580 wrappers are the same encoding.
+        let si = system_info_pattern(3, GspAbiVersion::R580);
+        let (mut a, mut b) = (
+            [0u8; GSP_SET_SYSTEM_INFO_BYTES],
+            [0u8; GSP_SET_SYSTEM_INFO_BYTES],
+        );
+        si.encode(&mut a).unwrap();
+        si.encode_for(GspAbiVersion::R580, None, &mut b).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(GspSetSystemInfo::decode(&a).unwrap(), si);
+    }
+
+    #[test]
+    fn gsp_set_system_info_matches_595_header_golden() {
+        check_system_info_golden(
+            GspAbiVersion::R595,
+            include_bytes!("testdata/gsp_system_info_595.golden"),
+        );
+    }
+
+    #[test]
+    fn gsp_set_system_info_abi_limits() {
+        let mut buf = [0u8; GSP_SET_SYSTEM_INFO_BYTES_595];
+        // 595-only fields cannot be sent to a 580 GSP-RM.
+        let si = GspSetSystemInfo {
+            pf0_device_control2_reg: 1,
+            ..GspSetSystemInfo::default()
+        };
+        assert_eq!(
+            si.encode_for(GspAbiVersion::R580, None, &mut buf),
+            Err(Error::BadVersion)
+        );
+        assert_eq!(
+            si.encode_for(GspAbiVersion::R595, None, &mut buf),
+            Ok(0x3b0)
+        );
+        // R620's GspSystemInfo is not modelled.
+        assert_eq!(
+            GspSetSystemInfo::default().encode_for(GspAbiVersion::R620, None, &mut buf),
+            Err(Error::BadVersion)
+        );
+        // A 580-sized buffer is too small for 595.
+        assert_eq!(
+            GspSetSystemInfo::default().encode_for(
+                GspAbiVersion::R595,
+                None,
+                &mut buf[..GSP_SET_SYSTEM_INFO_BYTES]
+            ),
+            Err(Error::BufferTooSmall)
+        );
+    }
+
+    /// Leaf order of `GSP_ARGUMENTS_CACHED` (see `--golden-manifest`): 580 has 13 leaves, 595
+    /// inserts the 5 queue parameters after leaf 3 and appends `rmStateMonitorBufferArgs`.
+    fn arguments_cached_pattern(p: usize, abi: GspAbiVersion) -> GspArgumentsCached {
+        let r595 = abi == GspAbiVersion::R595;
+        // 595 shifts every leaf after the message-queue block by 5.
+        let s = if r595 { 5 } else { 0 };
+        let mut mq = MessageQueueInitArguments {
+            shared_mem_phys_addr: u64_(0, p),
+            page_table_entry_count: u32_(1, p),
+            cmd_queue_offset: u64_(2, p),
+            stat_queue_offset: u64_(3, p),
+            ..MessageQueueInitArguments::default()
+        };
+        if r595 {
+            mq.queue_element_hdr_size = u64_(4, p);
+            mq.queue_element_size_min = u64_(5, p);
+            mq.queue_element_size_max = u64_(6, p);
+            mq.queue_header_align = u32_(7, p);
+            mq.queue_element_align = u32_(8, p);
+        }
+        GspArgumentsCached {
+            message_queue: mq,
+            sr: GspSrInitArguments {
+                old_level: u32_(4 + s, p),
+                flags: u32_(5 + s, p),
+                in_pm_transition: b(6 + s, p),
+            },
+            gpu_instance: u32_(7 + s, p),
+            dmem_stack: b(8 + s, p),
+            profiler: GspMemRegion {
+                pa: u64_(9 + s, p),
+                size: u64_(10 + s, p),
+            },
+            sysmem_heap: GspMemRegion {
+                pa: u64_(11 + s, p),
+                size: u64_(12 + s, p),
+            },
+            rm_state_monitor_buffer: if r595 {
+                GspMemRegion {
+                    pa: u64_(18, p),
+                    size: u64_(19, p),
+                }
+            } else {
+                GspMemRegion::default()
+            },
+        }
+    }
+
+    fn check_arguments_cached_golden(abi: GspAbiVersion, golden: &[u8]) {
+        let len = GspArgumentsCached::encoded_len(abi).unwrap();
+        assert_eq!(golden.len(), GOLDEN_PATTERNS * len);
+        for p in 0..GOLDEN_PATTERNS {
+            let args = arguments_cached_pattern(p, abi);
+            let mut buf = [0xa5u8; GSP_ARGUMENTS_CACHED_BYTES_595 + 8];
+            assert_eq!(args.encode_for(abi, &mut buf).unwrap(), len);
+            assert_image(golden, len, p, &buf, "GSP_ARGUMENTS_CACHED");
+            assert!(buf[len..].iter().all(|&x| x == 0xa5));
+            let want = &golden[p * len..(p + 1) * len];
+            assert_eq!(GspArgumentsCached::decode_for(abi, want).unwrap(), args);
+        }
+    }
+
+    #[test]
+    fn gsp_arguments_cached_matches_580_header_golden() {
+        check_arguments_cached_golden(
+            GspAbiVersion::R580,
+            include_bytes!("testdata/gsp_arguments_cached_580.golden"),
+        );
+    }
+
+    #[test]
+    fn gsp_arguments_cached_matches_595_header_golden() {
+        check_arguments_cached_golden(
+            GspAbiVersion::R595,
+            include_bytes!("testdata/gsp_arguments_cached_595.golden"),
+        );
+    }
+
+    #[test]
+    fn gsp_arguments_cached_abi_limits() {
+        let mut buf = [0u8; GSP_ARGUMENTS_CACHED_BYTES_595];
+        let with_queue_params = GspArgumentsCached {
+            message_queue: MessageQueueInitArguments::default().with_595_queue_params(),
+            ..GspArgumentsCached::default()
+        };
+        assert_eq!(
+            with_queue_params.encode_for(GspAbiVersion::R580, &mut buf),
+            Err(Error::BadVersion)
+        );
+        let n = with_queue_params
+            .encode_for(GspAbiVersion::R595, &mut buf)
+            .unwrap();
+        // The 595 queue parameters are the 580 framing constants (message_queue_cpu.c).
+        assert_eq!(rd_u64(&buf[..n], 0x20), 0x30);
+        assert_eq!(rd_u64(&buf[..n], 0x28), 0x1000);
+        assert_eq!(rd_u64(&buf[..n], 0x30), 0x10000);
+        assert_eq!(rd_u32(&buf[..n], 0x38), 4);
+        assert_eq!(rd_u32(&buf[..n], 0x3c), 12);
+        assert_eq!(
+            GspArgumentsCached::default().encode_for(GspAbiVersion::R620, &mut buf),
+            Err(Error::BadVersion)
+        );
+    }
+
+    #[test]
+    fn gsp_static_info_handles_follow_abi_offsets() {
+        let mut info = [0u8; GSP_STATIC_INFO_BYTES_580];
+        wr_u32(
+            &mut info,
+            GSP_STATIC_INFO_H_INTERNAL_CLIENT_580,
+            0xc1e0_0001,
+        );
+        wr_u32(
+            &mut info,
+            GSP_STATIC_INFO_H_INTERNAL_DEVICE_580,
+            0xde00_0002,
+        );
+        wr_u32(
+            &mut info,
+            GSP_STATIC_INFO_H_INTERNAL_SUBDEVICE_580,
+            0x5d00_0003,
+        );
+        wr_u32(
+            &mut info,
+            GSP_STATIC_INFO_H_INTERNAL_CLIENT_595,
+            0xc1e0_0595,
+        );
+        wr_u32(
+            &mut info,
+            GSP_STATIC_INFO_H_INTERNAL_DEVICE_595,
+            0xde00_0595,
+        );
+        wr_u32(
+            &mut info,
+            GSP_STATIC_INFO_H_INTERNAL_SUBDEVICE_595,
+            0x5d00_0595,
+        );
+        assert_eq!(
+            GspStaticInfoHandles::decode_for(GspAbiVersion::R580, &info),
+            Ok(GspStaticInfoHandles {
+                h_internal_client: 0xc1e0_0001,
+                h_internal_device: 0xde00_0002,
+                h_internal_subdevice: 0x5d00_0003,
+            })
+        );
+        assert_eq!(
+            GspStaticInfoHandles::decode_for(
+                GspAbiVersion::R595,
+                &info[..GSP_STATIC_INFO_BYTES_595]
+            ),
+            Ok(GspStaticInfoHandles {
+                h_internal_client: 0xc1e0_0595,
+                h_internal_device: 0xde00_0595,
+                h_internal_subdevice: 0x5d00_0595,
+            })
+        );
+        // A 595-sized reply is too short to be a 580 one.
+        assert_eq!(
+            GspStaticInfoHandles::decode_for(
+                GspAbiVersion::R580,
+                &info[..GSP_STATIC_INFO_BYTES_595]
+            ),
+            Err(Error::BufferTooSmall)
+        );
+        assert_eq!(
+            GspStaticInfoHandles::decode_for(GspAbiVersion::R620, &info),
+            Err(Error::BadVersion)
+        );
+    }
+
+    #[test]
+    fn r595_abi_param_events_and_framing() {
+        assert_eq!(
+            GspAbiVersion::from_module_param(595),
+            Some(GspAbiVersion::R595)
+        );
+        assert!(!GspAbiVersion::R595.uses_mctp());
+        assert!(!GspAbiVersion::R580.uses_mctp());
+        assert!(GspAbiVersion::R620.uses_mctp());
+        assert_eq!(event::num_events(GspAbiVersion::R580), 0x1024);
+        assert_eq!(event::num_events(GspAbiVersion::R595), 0x102a);
+        assert_eq!(event::num_events(GspAbiVersion::R620), 0x102e);
+        // 0x1023 means different things in 580 and 595.
+        assert_eq!(event::r580::NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE, 0x1023);
+        assert_eq!(event::r595::TRIGGER_BUGCHECK, 0x1023);
+    }
+
+    #[test]
+    fn map_memory_dma_v2c05_carries_kind_override_for_r595_only() {
+        let p = MapMemoryDmaPayload {
+            client: 0x1111_1111,
+            device: 0x2222_2222,
+            dma: 0x3333_3333,
+            memory: 0x4444_4444,
+            offset: 0x5555_5555_5555_5555,
+            length: 0x6666_6666_6666_6666,
+            flags: 0x7777_7777,
+            kind_override: 0x0000_00fe,
+            dma_offset: 0x8888_8888_8888_8888,
+        };
+        let (mut a, mut b) = ([0u8; 0x40], [0u8; 0x40]);
+        assert_eq!(p.encode_for(GspAbiVersion::R595, &mut a), Ok(0x38));
+        assert_eq!(p.encode_for(GspAbiVersion::R580, &mut b), Ok(0x38));
+        // v2C_05 puts kindOverride in v03_00's padding; nothing else moves.
+        assert_eq!(rd_u32(&a, MAP_MEMORY_DMA_V2C_05_KIND_OVERRIDE), 0xfe);
+        assert_eq!(rd_u32(&b, MAP_MEMORY_DMA_V2C_05_KIND_OVERRIDE), 0);
+        for off in (0..0x38).filter(|o| !(0x24..0x28).contains(o)) {
+            assert_eq!(a[off], b[off], "byte +{off:#x}");
+        }
+        assert_eq!(rd_u64(&a, 0x28), 0x8888_8888_8888_8888);
+        assert_eq!(
+            MapMemoryDmaPayload::decode_for(GspAbiVersion::R595, &a),
+            Ok(p)
+        );
+        assert_eq!(
+            MapMemoryDmaPayload::decode_for(GspAbiVersion::R580, &b),
+            Ok(MapMemoryDmaPayload {
+                kind_override: 0,
+                ..p
+            })
+        );
+    }
+
+    #[test]
+    fn nvos46_ioctl_reads_dma_offset_at_0x30_not_kind_override() {
+        let mut top = [0u8; NVOS46_BYTES];
+        wr_u32(&mut top, 0x00, 0xc1);
+        wr_u32(&mut top, 0x04, 0xde);
+        wr_u32(&mut top, 0x08, 0xd3);
+        wr_u32(&mut top, 0x0c, 0x3e);
+        wr_u64(&mut top, 0x10, 0x1000);
+        wr_u64(&mut top, 0x18, 0x2000);
+        wr_u32(&mut top, 0x20, 0x11);
+        wr_u32(&mut top, NVOS46_FLAGS2, 0x22);
+        wr_u32(&mut top, NVOS46_KIND_OVERRIDE, 0xfe);
+        wr_u64(&mut top, NVOS46_DMA_OFFSET, 0x0000_7f00_0000_0000);
+        let p = Nvos46Params::decode(&top).unwrap();
+        assert_eq!(p.flags2, 0x22);
+        assert_eq!(p.kind_override, 0xfe);
+        assert_eq!(p.dma_offset, 0x0000_7f00_0000_0000);
+        // flags = 0x11 has no PAGE_KIND_OVERRIDE, so the kind is not forwarded.
+        let rpc = p.rpc_payload(GspAbiVersion::R595).unwrap();
+        assert_eq!(
+            (rpc.kind_override, rpc.dma_offset),
+            (0, 0x0000_7f00_0000_0000)
+        );
+        // The reply writes dmaOffset and status only; kindOverride is left as the caller set it.
+        Nvos46Params::write_reply(&mut top, Some(0x0000_7f00_1234_0000), 0).unwrap();
+        assert_eq!(rd_u64(&top, NVOS46_DMA_OFFSET), 0x0000_7f00_1234_0000);
+        assert_eq!(rd_u32(&top, NVOS46_KIND_OVERRIDE), 0xfe);
+        assert_eq!(rd_u32(&top, NVOS46_STATUS), 0);
+        // A failed map leaves dmaOffset alone and reports the status.
+        Nvos46Params::write_reply(&mut top, None, 0x56).unwrap();
+        assert_eq!(rd_u64(&top, NVOS46_DMA_OFFSET), 0x0000_7f00_1234_0000);
+        assert_eq!(rd_u32(&top, NVOS46_STATUS), 0x56);
+        assert_eq!(
+            Nvos46Params::decode(&top[..0x3f]),
+            Err(Error::BufferTooSmall)
+        );
+    }
+
+    #[test]
+    fn nvos46_page_kind_is_resolved_like_virtmem_map_to() {
+        let base = Nvos46Params {
+            flags: 0x11,
+            kind_override: 0xfe,
+            ..Nvos46Params::default()
+        };
+        let with = |flags: u32| Nvos46Params { flags, ..base };
+        for abi in [
+            GspAbiVersion::R580,
+            GspAbiVersion::R595,
+            GspAbiVersion::R620,
+        ] {
+            // Neither flag: kind 0.
+            assert_eq!(base.rpc_payload(abi).unwrap().kind_override, 0);
+            // Explicit override: kindOverride is used.
+            let ov = with(0x11 | NVOS46_FLAGS_PAGE_KIND_OVERRIDE_YES);
+            assert_eq!(ov.rpc_payload(abi).unwrap().kind_override, 0xfe);
+            // Both: INVALID_ARGUMENT in 580 and 595 alike.
+            let both =
+                with(0x11 | NVOS46_FLAGS_PAGE_KIND_OVERRIDE_YES | NVOS46_FLAGS_PAGE_KIND_VIRTUAL);
+            assert_eq!(both.rpc_payload(abi), Err(NvStatus::INVALID_ARGUMENT));
+        }
+        // PAGE_KIND_VIRTUAL needs the virtual memory's kind, which only v2C_05 carries.
+        let virt = with(0x11 | NVOS46_FLAGS_PAGE_KIND_VIRTUAL);
+        assert_eq!(
+            virt.rpc_payload(GspAbiVersion::R595),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            virt.rpc_payload(GspAbiVersion::R580).unwrap().kind_override,
+            0
         );
     }
 }
