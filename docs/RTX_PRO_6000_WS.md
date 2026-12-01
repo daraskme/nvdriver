@@ -203,16 +203,59 @@ transport, and the old BAR0-indexed ring did not match NVIDIA's protocol in any 
   thread, which must park (as the pre-GSP runtimes do) or the open fails with `-EIO`. After
   publishing, that thread now takes the RM API lock and parks in `nv_rs_runtime_park`; on a stop
   request it tears its session down. GR-reset and HSHUB requests are answered with `-ENOSYS`.
-  Still open (found by review, pre-existing in the C owner lifecycle): a session published
-  first through the diagnostic node is reused by the runtime thread without parking, so that
-  open still fails with `-EIO`; the last GPU fd release tears the session down while the owner
-  stays `runtime_started`; a PCI remove racing the first open can miss its stop request; and
-  with runtime PM, a resume that restarts the runtime can wait on a worker that is itself
-  waiting for that resume. Publication, reuse and teardown need to follow the runtime owner's
-  state.
-- **Multi-GPU routing.** `forward_escape` is called with GPU 0, which means "first active
-  session", so with several GPUs an ioctl can reach the wrong one. This was already the case
-  before these changes.
+  The session's lifetime follows the runtime owner (`gpu_owner.c`):
+  - The session lives as long as the runtime, like the pre-GSP runtimes' engines: from the
+    first open until PCI remove or system suspend, across files and clients. The last GPU
+    file's release no longer tears it down in runtime mode (that left the owner "started"
+    with no session). Without runtime engines, a GPU file release that frees the GPU's last
+    RM device objects still tears it down (a session published through the diagnostic node
+    alone is not). A parked runtime holds a module reference (`GpuLease`), so with a GSP
+    session up the module unloads only after the GPU is unbound, as with pre-GSP runtimes.
+  - The owner is reference-counted (`kref`): the driver, the RM API node, diagnostic-node
+    files, and any caller that starts the runtime outside `nv_rs_rmapi_lock` hold a
+    reference, so `runtime_lock` stays valid for an open racing a PCI remove.
+  - An open of a running runtime whose GSP-RM session saw a fatal event fails (`-EIO`)
+    until a reset, like a fresh boot (`nv_rs_gsp_session_fatal`).
+  - The pool has a slot per registry GPU (32): in runtime mode a slot is freed only when the
+    runtime stops (remove or system suspend) and the GSP is confirmed stopped; otherwise it
+    stays `stuck`.
+  - Every runtime-mode first open runs on the owner's thread, which parks whether it
+    published the GSP session or found one; the diagnostic node starts the runtime instead of
+    calling first open itself. Maxwell/Pascal runtimes now park too (they returned and so
+    failed with `-EIO`), with the RM API lock taken before their activation, and fail with
+    `-ENOSPC` when no live-engine slot is free (checked before any register write) instead of
+    parking without an engine.
+  - PCI remove (and node exit) retires the owner under `runtime_lock`: a racing open either
+    started first and is stopped, or fails with `-ENODEV`. Opens recheck the node generation.
+  - System suspend stops a running runtime and refuses starts (kernel clients are not
+    frozen) until resume, which restarts only a runtime the suspend stopped and keeps a
+    failed restart pending. A suspend that finds the GPU lost still refuses starts, even of a
+    runtime still marked started. Hibernation `thaw` does nothing, as in NVIDIA's driver, so
+    an aborted hibernation leaves the GPU suspended (and refusing starts) until restore. Runtime PM never starts or stops the runtime: a parked runtime
+    holds a runtime-PM reference, so runtime suspend refuses with `-EBUSY` while it runs.
+  - Session lookups by GPU id are exact; `0` is a wildcard only in `forward_escape`.
+  Still open:
+  - GSP-RM clients created through forwarded `RM_ALLOC`s are not freed when their file
+    closes (NVIDIA frees a client's objects on close); they live until the session ends.
+    System suspend tears the session down and resume boots a new one, so handles held by
+    open files do not survive it.
+  - Pre-existing, outside GSP: a parked GV100 runtime holds the GPU operation mutex, which
+    system suspend takes (`verify_alive`) before asking it to stop; pre-GSP runtime start and
+    stop change `LIVE_ENGINES` under the RM API lock while ioctls read it under the RM API
+    node lock; a removed GPU's minor can be reused by a concurrent probe before
+    `misc_deregister`; an open in the window before the probe sets the node's owner does not
+    start the runtime; a kernel (modeset) close looks its GPU up again by BDF, so after a
+    re-probe it can release the new GPU's open, and a modeset open that fails after the RM
+    open does not undo it; a failed runtime restart on resume returns before
+    `nv_rs_gpu_pm_resume_finish`, leaving the Rust PM state suspended.
+- **Multi-GPU routing.** The RM ioctl path does not resolve an escape's GPU and calls
+  `forward_escape` with GPU 0, meaning "the only session". With one GSP session (this
+  workstation's single RTX PRO 6000) and no other runtime GPU, that is exact. With several
+  sessions, forwardable escapes now fail with `NV_ERR_INVALID_STATE` instead of going to the
+  first session (which, with sessions now kept for the runtime's lifetime, would misroute
+  even sequential use of different GPUs) or to the local RM (which holds none of GSP-RM's
+  handles). With one GSP GPU next to a pre-GSP runtime GPU, the pre-GSP GPU's escapes are
+  still forwarded to the GSP one. Routing by the escape's client/device objects is still to do.
 - **GSP instance.** `GSP_ARGUMENTS_CACHED.gpuInstance` is 0; NVIDIA uses the RM GPU instance.
 - **Event delivery.** NVIDIA handles GSP events in its interrupt bottom half. nvdriver sees them
   only while a boot or RPC is polling and in the pre-send drain. A fatal event that arrives

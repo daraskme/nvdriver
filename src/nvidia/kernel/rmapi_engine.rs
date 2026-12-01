@@ -3752,13 +3752,20 @@ impl LiveEnginePool {
     }
 
     #[inline(never)]
+    /// `true` if [`Self::activate_legacy`] would find a slot for `gpu_id`.
+    pub fn has_slot_for(&self, gpu_id: u32) -> bool {
+        self.engines
+            .iter()
+            .any(|e| (e.active && e.gpu_id == gpu_id) || !e.active)
+    }
+
     pub fn activate_legacy(
         &mut self,
         gpu_id: u32,
         pci: *mut c_void,
         profile: &'static LegacyChipProfile,
         main_ctx_size: u64,
-    ) {
+    ) -> bool {
         let slot = self
             .engines
             .iter()
@@ -3766,6 +3773,9 @@ impl LiveEnginePool {
             .or_else(|| self.engines.iter().position(|e| !e.active));
         if let Some(idx) = slot {
             self.engines[idx].activate_legacy(gpu_id, pci, profile, main_ctx_size);
+            true
+        } else {
+            false
         }
     }
 

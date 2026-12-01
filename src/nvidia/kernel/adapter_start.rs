@@ -1637,6 +1637,10 @@ fn boot_maxwell_pascal_pre_gsp(
     if level == 0 {
         return Err(-95);
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime && !unsafe { crate::rmapi_node::legacy_runtime_slot_available(pci) } {
+        return Err(-28); // -ENOSPC, before any register write
+    }
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
@@ -1690,10 +1694,26 @@ fn boot_maxwell_pascal_pre_gsp(
 
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
-        unsafe {
-            crate::rmapi_node::activate_legacy_runtime(pci, profile, main_ctx_size);
+        // `activate_legacy_runtime` registers the GPU with modeset, which requires the RM API
+        // lock; parking (below) expects it held too and hands it back while idle.
+        let _api = unsafe { ApiGuard::acquire() };
+        if !unsafe { crate::rmapi_node::activate_legacy_runtime(pci, profile, main_ctx_size) } {
+            return Err(-28); // -ENOSPC: no live-engine slot (or no RM API node) for it
         }
         unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3) };
+        // The runtime owner thread parks like the GV100 runtime (`bar1_bringup`); returning
+        // would make the owner report the open as failed (-EIO) with the engines left live.
+        // The engines stay up across sessions and are deactivated when the runtime stops.
+        unsafe {
+            extern "C" {
+                fn nv_rs_runtime_is_owner_thread(pci: *mut core::ffi::c_void) -> bool;
+                fn nv_rs_runtime_park(pci: *mut core::ffi::c_void);
+            }
+            if nv_rs_runtime_is_owner_thread(pci) {
+                nv_rs_runtime_park(pci);
+                crate::rmapi_node::deactivate_runtime(pci);
+            }
+        }
         return Ok(());
     }
 
@@ -1728,17 +1748,17 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                 } else {
                     unsafe { nv_rs_bringup_level() }
                 };
-                let published = crate::gsp_bringup::boot_gsp_rm(&lease, boot_id, level)?;
+                // `true`: published now; `false` in runtime mode: an existing session reused.
+                let _published = crate::gsp_bringup::boot_gsp_rm(&lease, boot_id, level)?;
                 // The runtime first-open thread must park like the pre-GSP runtimes, or the
-                // owner reports the open as failed (-EIO) while the session stays published.
-                // Parking hands the RM API lock back while idle and retakes it to tear down.
+                // owner reports the open as failed (-EIO). It owns the session either way
+                // (every runtime-mode first open runs on this thread), and tears it down on
+                // stop. Parking hands the RM API lock back while idle and retakes it to stop.
                 #[cfg(not(nv_rs_edu_guest))]
-                if runtime && published {
+                if runtime {
                     let _api = unsafe { ApiGuard::acquire() };
                     crate::gsp_bringup::park_runtime_session(lease.pci_token());
                 }
-                #[cfg(nv_rs_edu_guest)]
-                let _ = published;
                 return Ok(());
             }
             if let Some(legacy_profile) =

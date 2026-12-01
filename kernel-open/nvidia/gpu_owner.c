@@ -16,6 +16,7 @@
 #include <linux/miscdevice.h>
 #include <linux/version.h>
 #include <linux/firmware.h>
+#include <linux/kref.h>
 #include "pci_adapter.h"
 #include "gpu_owner.h"
 struct nv_rs_gpu_owner {
@@ -38,6 +39,13 @@ struct nv_rs_gpu_owner {
     struct completion runtime_hshub_done;
     wait_queue_head_t runtime_wq;
     bool runtime_started;
+    /* Set once by nv_rs_gpu_owner_runtime_retire (PCI remove): no runtime starts after it. */
+    bool runtime_retired;
+    /* Between a system suspend and its resume no runtime starts; runtime_lock. */
+    bool runtime_suspended;
+    /* A system suspend stopped a running runtime; resume restarts it; runtime_lock. */
+    bool runtime_restart_on_resume;
+    struct kref ref;
     bool runtime_parked;
     bool runtime_stop_req;
     bool runtime_gr_reset_req;
@@ -326,17 +334,22 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
     return owner->runtime_gr_reset_rc;
 }
 
-int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
+/* Starts the runtime thread unless it runs; runtime_lock held. */
+static int runtime_start_locked(struct nv_rs_gpu_owner *owner)
 {
     struct task_struct *task;
     int err, slot = -1, i;
-    if (!owner || !runtime_engines)
-        return 0;
-    mutex_lock(&owner->runtime_lock);
+    if (owner->runtime_retired)
+        return -ENODEV;
+    /* Before the started check: a suspend that found the GPU lost leaves it "started". */
+    if (owner->runtime_suspended)
+        return -EBUSY;
     if (owner->runtime_started) {
-        err = owner->runtime_error;
-        mutex_unlock(&owner->runtime_lock);
-        return err;
+        /* A running GSP-RM session that saw a fatal event needs a reset: refuse the open, as
+         * a fresh boot would (595's bFatalError). */
+        if (!owner->runtime_error && nv_rs_gsp_session_fatal(nv_rs_pci_gpu_id(owner->pci)))
+            return -EIO;
+        return owner->runtime_error;
     }
     init_completion(&owner->runtime_ready);
     init_completion(&owner->runtime_stop);
@@ -360,7 +373,6 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     }
     if (slot < 0) {
         mutex_unlock(&runtime_owner_lock);
-        mutex_unlock(&owner->runtime_lock);
         return -ENOSPC;
     }
     nv_rs_runtime_owners[slot] = owner;
@@ -371,17 +383,41 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         if (nv_rs_runtime_owners[slot] == owner)
             nv_rs_runtime_owners[slot] = NULL;
         mutex_unlock(&runtime_owner_lock);
-        err = PTR_ERR(task);
-        mutex_unlock(&owner->runtime_lock);
-        return err;
+        return PTR_ERR(task);
     }
     wait_for_completion(&owner->runtime_ready);
     err = owner->runtime_error;
-    if (err) {
+    if (err)
         wait_for_completion(&owner->runtime_stopped);
-    } else {
+    else
         owner->runtime_started = true;
+    return err;
+}
+
+/* Stops the runtime thread if it runs; runtime_lock held. The thread never takes
+ * runtime_lock, so waiting for it here cannot deadlock. */
+static void runtime_stop_locked(struct nv_rs_gpu_owner *owner)
+{
+    if (owner->runtime_started) {
+        WRITE_ONCE(owner->runtime_stop_req, true);
+        wake_up(&owner->runtime_wq);
+        complete(&owner->runtime_stop);
+        wait_for_completion(&owner->runtime_stopped);
+        owner->runtime_started = false;
+        owner->runtime_parked = false;
     }
+}
+
+/* Starts the runtime unless it runs (or the owner is retired or system-suspended). Every
+ * runtime-mode first open goes through here, so the runtime thread owns what it brings up;
+ * the runtime then lives until PCI remove or system suspend, across files and clients. */
+int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
+{
+    int err;
+    if (!owner || !runtime_engines)
+        return 0;
+    mutex_lock(&owner->runtime_lock);
+    err = runtime_start_locked(owner);
     mutex_unlock(&owner->runtime_lock);
     return err;
 }
@@ -391,16 +427,96 @@ void nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
     if (!owner)
         return;
     mutex_lock(&owner->runtime_lock);
+    runtime_stop_locked(owner);
+    mutex_unlock(&owner->runtime_lock);
+}
+
+/* System suspend: stop a running runtime and remember to restart it on resume. */
+void nv_rs_gpu_owner_runtime_suspend(struct nv_rs_gpu_owner *owner)
+{
+    if (!owner)
+        return;
+    mutex_lock(&owner->runtime_lock);
+    /* Kernel clients are not frozen: no start until resume. */
+    owner->runtime_suspended = true;
     if (owner->runtime_started) {
-        WRITE_ONCE(owner->runtime_stop_req, true);
-        wake_up(&owner->runtime_wq);
-        complete(&owner->runtime_stop);
-        wait_for_completion(&owner->runtime_stopped);
-        owner->runtime_started = false;
-        owner->runtime_parked = false;
+        runtime_stop_locked(owner);
+        owner->runtime_restart_on_resume = true;
     }
     mutex_unlock(&owner->runtime_lock);
 }
+
+/* System suspend of a GPU that no longer answers: nothing can be stopped through it, but no
+ * runtime may start until resume either. */
+void nv_rs_gpu_owner_runtime_block(struct nv_rs_gpu_owner *owner)
+{
+    if (!owner)
+        return;
+    mutex_lock(&owner->runtime_lock);
+    owner->runtime_suspended = true;
+    mutex_unlock(&owner->runtime_lock);
+}
+
+/* System resume (or a failed suspend's rollback): accept starts again and restart only a
+ * runtime the suspend stopped. A failed restart stays pending for the next resume. */
+int nv_rs_gpu_owner_runtime_resume(struct nv_rs_gpu_owner *owner)
+{
+    int err = 0;
+    if (!owner)
+        return 0;
+    mutex_lock(&owner->runtime_lock);
+    owner->runtime_suspended = false;
+    if (owner->runtime_restart_on_resume && runtime_engines) {
+        err = runtime_start_locked(owner);
+        if (!err)
+            owner->runtime_restart_on_resume = false;
+    }
+    mutex_unlock(&owner->runtime_lock);
+    return err;
+}
+
+/* Runtime PM never stops or starts the runtime: a started runtime holds a runtime-PM
+ * reference, so runtime suspend only runs while it is stopped. Taking runtime_lock there
+ * could wait on a start whose thread waits on that very suspend. */
+bool nv_rs_gpu_owner_runtime_running(struct nv_rs_gpu_owner *owner)
+{
+    return owner && READ_ONCE(owner->runtime_started);
+}
+
+/* PCI remove: stop the runtime for good. The flag is set under runtime_lock, so an open
+ * that took its owner reference before remove either started the runtime first (and it is
+ * stopped here) or fails with -ENODEV. */
+void nv_rs_gpu_owner_runtime_retire(struct nv_rs_gpu_owner *owner)
+{
+    if (!owner)
+        return;
+    mutex_lock(&owner->runtime_lock);
+    owner->runtime_retired = true;
+    owner->runtime_restart_on_resume = false;
+    runtime_stop_locked(owner);
+    mutex_unlock(&owner->runtime_lock);
+}
+
+static void owner_free(struct kref *ref)
+{
+    kfree(container_of(ref, struct nv_rs_gpu_owner, ref));
+}
+
+/* Owner references: the driver holds one from create until destroy_owner; the RM API node and
+ * the diagnostic node's files hold one while they can reach the owner, and callers that start
+ * the runtime outside nv_rs_rmapi_lock hold one across the call, so runtime_lock and the
+ * runtime state stay valid for them after remove. */
+void nv_rs_gpu_owner_get(struct nv_rs_gpu_owner *owner)
+{
+    kref_get(&owner->ref);
+}
+
+void nv_rs_gpu_owner_put(struct nv_rs_gpu_owner *owner)
+{
+    if (owner)
+        kref_put(&owner->ref, owner_free);
+}
+
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
     dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
@@ -486,7 +602,8 @@ static void destroy_owner(void *opaque)
      * has its own retained PCI reference through any delayed cleanup. */
     if (owner->owns_pci) nv_rs_pci_put(owner->pci);
     if (atomic_dec_and_test(&pending_owners)) wake_up_all(&owner_wait);
-    kfree(owner);
+    /* The driver's reference; files and the RM API node may still hold theirs. */
+    nv_rs_gpu_owner_put(owner);
 }
 static void schedule_retry(void *opaque)
 {
@@ -538,6 +655,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     mutex_init(&owner->runtime_lock);
     atomic_set(&owner->operation_waiters,0);
     INIT_DELAYED_WORK(&owner->retry, retry_worker);
+    kref_init(&owner->ref);
     owner->gpu = kzalloc(nv_rs_gpu_state_size(), GFP_KERNEL);
     if (!owner->gpu) { kfree(owner); return -ENOMEM; }
     error = nv_rs_gpu_prepare_owned(pci, info, owner->gpu, owner, destroy_owner, schedule_retry, lock_operation, unlock_operation);
@@ -575,13 +693,38 @@ static int open_gpu(struct inode *inode, struct file *file)
     struct nv_rs_gpu_owner *owner = container_of(device, struct nv_rs_gpu_owner, open_device);
 
     /* misc_open holds its registration lock through this callback.
-     * Remove joins the callback before retiring and freeing the owner. */
+     * Remove joins the callback before retiring and freeing the owner.
+     * With runtime engines the first open belongs to the owner's runtime thread (which parks
+     * and owns what it brings up), as for the RM API node; a direct first open here would
+     * publish engines (a GSP-RM session) that no runtime thread owns. */
+    if (nv_rs_runtime_engines()) {
+        int err;
+        nv_rs_gpu_owner_get(owner);
+        err = nv_rs_gpu_owner_runtime_start(owner);
+        if (err) {
+            nv_rs_gpu_owner_put(owner);
+            return err;
+        }
+        /* The file holds its owner reference until release. */
+        file->private_data = owner;
+        return 0;
+    }
     return nv_rs_gpu_first_open(&owner->key);
+}
+
+static int release_gpu(struct inode *inode, struct file *file)
+{
+    (void)inode;
+    if (nv_rs_runtime_engines()) {
+        nv_rs_gpu_owner_put(file->private_data);
+    }
+    return 0;
 }
 
 static const struct file_operations gpu_open_operations = {
     .owner = THIS_MODULE,
     .open = open_gpu,
+    .release = release_gpu,
     /* Match stock 580.178.04 nvidia_fops: omit .llseek (NULL -> -ESPIPE on all kernels). */
 };
 
@@ -609,6 +752,7 @@ int nv_rs_gpu_owner_register_open(struct nv_rs_gpu_owner *owner)
 
 void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
 {
+    nv_rs_gpu_owner_runtime_retire(owner);
     nv_rs_gpu_mark_removed(owner->gpu);
     if (owner->open_registered) {
         misc_deregister(&owner->open_device);

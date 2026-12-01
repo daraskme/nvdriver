@@ -782,18 +782,24 @@ pub(crate) unsafe fn activate_legacy_runtime(
     pci: *mut core::ffi::c_void,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     main_ctx_size: u64,
-) {
+) -> bool {
     extern "C" {
         fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     }
     let node_ptr = RMAPI_NODE_PTR;
     if node_ptr.is_null() {
-        return;
+        return false;
     }
     let node = &mut *node_ptr;
     let gpu_id = nv_rs_pci_gpu_id(pci);
     if gpu_id == u32::MAX {
-        return;
+        return false;
+    }
+    if !(&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(gpu_id, pci, profile, main_ctx_size)
+    {
+        // Every live-engine slot is taken: report it rather than park with no engine (and
+        // before the RM node's facts change).
+        return false;
     }
     if let Some(facts) = node.gpus.facts_mut(gpu_id) {
         facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
@@ -801,8 +807,19 @@ pub(crate) unsafe fn activate_legacy_runtime(
             last: 0x3_dfff_ffff,
         });
     }
-    (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).activate_legacy(gpu_id, pci, profile, main_ctx_size);
     crate::modeset_ffi::register_live_gpu(gpu_id);
+    true
+}
+
+/// `true` if a Maxwell/Pascal runtime for `pci` can get a live-engine slot. Checked before
+/// the boot programs the GPU, so a full pool fails the open without touching it.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn legacy_runtime_slot_available(pci: *mut core::ffi::c_void) -> bool {
+    extern "C" {
+        fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+    }
+    let gpu_id = nv_rs_pci_gpu_id(pci);
+    gpu_id != u32::MAX && (*ptr::addr_of!(LIVE_ENGINES)).has_slot_for(gpu_id)
 }
 
 /// Deactivates the live GV100/legacy/GSP-RM engine before teardown.
@@ -813,8 +830,9 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
     }
     let gpu_id = nv_rs_pci_gpu_id(pci);
     if gpu_id != u32::MAX {
-        if crate::gsp_bringup::has_active_session(gpu_id) {
-            crate::gsp_bringup::teardown_gsp_rm(gpu_id);
+        // Exact: `0` is a real GPU id here, not "the first session".
+        if crate::gsp_bringup::has_session_exact(gpu_id) {
+            crate::gsp_bringup::teardown_gsp_rm_exact(gpu_id);
         }
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
         let node_ptr = RMAPI_NODE_PTR;
@@ -1835,8 +1853,18 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
     let freed = (&mut *node).gpu_release_with(&mut KernelOs, minor) as i32;
     #[cfg(not(nv_rs_edu_guest))]
     if let Some(gpu_id) = (&*node).gpus.gpu_id_of_minor(minor) {
-        if freed > 0 && crate::gsp_bringup::has_active_session(gpu_id) {
-            crate::gsp_bringup::teardown_gsp_rm(gpu_id);
+        if freed > 0 && crate::gsp_bringup::has_session_exact(gpu_id) {
+            extern "C" {
+                fn nv_rs_runtime_engines() -> bool;
+            }
+            // With runtime engines the session belongs to the parked runtime thread and lives
+            // as long as it does (until PCI remove or system suspend), like the pre-GSP
+            // runtimes' engines; tearing it down here would leave the owner "started" with no
+            // session behind it.
+            if nv_rs_runtime_engines() {
+                return freed;
+            }
+            crate::gsp_bringup::teardown_gsp_rm_exact(gpu_id);
         }
     }
     freed

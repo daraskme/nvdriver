@@ -79,7 +79,9 @@ const GSP_DEFAULT_FB_SIZE: u64 = 16u64 << 30;
 const GSP_BOOT_POLL_ITERS: u32 = 100_000;
 const GSP_RPC_POLL_ITERS: u32 = 100_000;
 const REG_PFB_CSTATUS: u32 = 0x0010_0ce0;
-const MAX_GSP_SESSIONS: usize = 8;
+/// One slot per GPU the registry can hold (`gpu_registry`): in runtime mode a session lives
+/// until remove or suspend, so slots are not freed by closing files.
+const MAX_GSP_SESSIONS: usize = 32;
 
 const NOTE_GSP_STAGE: u32 = 0x4753_0001;
 const NOTE_GSP_FAMILY: u32 = 0x4753_0002;
@@ -1190,6 +1192,11 @@ impl GspSessionPool {
 
     fn by_gpu_mut(&mut self, gpu_id: u32) -> Option<&mut LiveGspSession> {
         if gpu_id == 0 {
+            // The RM ioctl path does not yet resolve an escape's GPU, so `0` means "the only
+            // session". With several, forwarding to the first would misroute: refuse instead.
+            if self.sessions.iter().filter(|s| s.active).count() != 1 {
+                return None;
+            }
             self.sessions.iter_mut().find(|s| s.active)
         } else {
             self.sessions
@@ -1200,12 +1207,6 @@ impl GspSessionPool {
 
     fn any_active(&self) -> bool {
         self.sessions.iter().any(|s| s.active)
-    }
-
-    fn has_active(&self, gpu_id: u32) -> bool {
-        self.sessions
-            .iter()
-            .any(|s| s.active && (gpu_id == 0 || s.gpu_id == gpu_id))
     }
 
     /// Claims a slot for booting `gpu_id` (exact match: `0` is a real GPU id here).
@@ -1327,23 +1328,30 @@ impl Drop for SlotReservation {
 
 static mut GSP_SESSIONS: GspSessionPool = GspSessionPool::new();
 
-/// Returns `true` if `gpu_id` (or any GPU when `gpu_id == 0`) has an active live GSP-RM RPC session.
-pub fn has_active_session(gpu_id: u32) -> bool {
-    PoolGuard::lock().pool().has_active(gpu_id)
+/// `true` if `gpu_id`'s published session saw a fatal GSP event. The runtime owner checks it
+/// (under its `runtime_lock`, then this pool's lock) before reporting an open of an already
+/// running runtime as successful: like 595's `bFatalError`, the GPU needs a reset first.
+#[no_mangle]
+pub extern "C" fn nv_rs_gsp_session_fatal(gpu_id: u32) -> bool {
+    PoolGuard::lock()
+        .pool()
+        .sessions
+        .iter()
+        .any(|s| s.active && s.gpu_id == gpu_id && s.is_fatal())
+}
+
+/// Returns `true` if `gpu_id` (exact match: `0` is a real GPU id) has a published session.
+pub fn has_session_exact(gpu_id: u32) -> bool {
+    PoolGuard::lock()
+        .pool()
+        .sessions
+        .iter()
+        .any(|s| s.active && s.gpu_id == gpu_id)
 }
 
 /// Returns `true` if any Turing–Blackwell GPU has an active live GSP-RM RPC session.
 pub fn any_active_session() -> bool {
     PoolGuard::lock().pool().any_active()
-}
-
-/// Sends `UNLOADING_GUEST_DRIVER` (`0x2f`) and tears down the live GSP-RM session for `gpu_id`.
-#[inline(never)]
-pub fn teardown_gsp_rm(gpu_id: u32) {
-    let mut guard = PoolGuard::lock();
-    if let Some(session) = guard.pool().by_gpu_mut(gpu_id) {
-        session.teardown();
-    }
 }
 
 /// Runtime-engine owners keep their first-open thread parked for the GPU's lifetime (as the
@@ -1363,8 +1371,27 @@ pub fn park_runtime_session(pci: *mut c_void) {
     }
 }
 
-/// Like [`teardown_gsp_rm`], but `0` is a real GPU id rather than "first active session".
-fn teardown_gsp_rm_exact(gpu_id: u32) {
+/// Writes `NV_ERR_INVALID_STATE` into a forwardable escape's status field.
+fn refuse_ambiguous_escape(escape: u32, top: &mut [u8]) -> Option<NvStatus> {
+    const NV_ERR_INVALID_STATE: NvStatus = NvStatus(0x40);
+    let st = NV_ERR_INVALID_STATE;
+    match escape {
+        0x29 if top.len() >= 0x10 => wr_u32_le(top, 12, st.0),
+        0x2a if top.len() >= 0x20 => wr_u32_le(top, 28, st.0),
+        0x2b if top.len() >= 0x30 => wr_u32_le(top, 40, st.0),
+        0x2b if top.len() >= 0x20 => wr_u32_le(top, 28, st.0),
+        0x34 if top.len() >= 0x1c => wr_u32_le(top, 24, st.0),
+        0x57 if top.len() >= NVOS46_BYTES => {
+            let _ = Nvos46Params::write_reply(top, None, st.0);
+        }
+        _ => return None,
+    }
+    Some(st)
+}
+
+/// Sends `UNLOADING_GUEST_DRIVER` (`0x2f`) and tears down the live GSP-RM session of `gpu_id`
+/// (exact match: `0` is a real GPU id, not "the first session").
+pub fn teardown_gsp_rm_exact(gpu_id: u32) {
     let mut guard = PoolGuard::lock();
     if let Some(session) = guard
         .pool()
@@ -1405,6 +1432,11 @@ pub fn forward_escape(
     // Held for the whole RPC: teardown cannot free the workspace or queues underneath it, and
     // no other caller can consume this RPC's reply.
     let mut guard = PoolGuard::lock();
+    if gpu_id == 0 && guard.pool().sessions.iter().filter(|s| s.active).count() > 1 {
+        // The escape's GPU is not resolved yet, so with several sessions it cannot be routed.
+        // Fail it instead of handing it to the local RM, which holds none of GSP-RM's handles.
+        return refuse_ambiguous_escape(escape, top);
+    }
     let session = guard.pool().by_gpu_mut(gpu_id)?;
     if !session.active || session.pci.is_null() || session.workspace.is_null() {
         return None;

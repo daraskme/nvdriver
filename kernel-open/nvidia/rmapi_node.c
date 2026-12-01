@@ -1106,19 +1106,28 @@ static int nv_rs_rmapi_gpu_open_file(struct inode *inode, struct file *file)
     int result;
     if (!context)
         return -ENOMEM;
+    unsigned int generation = 0;
     mutex_lock(&nv_rs_rmapi_lock);
-    if (node->live)
+    if (node->live) {
         owner = node->owner;
+        generation = node->generation;
+        if (owner)
+            nv_rs_gpu_owner_get(owner);
+    }
     mutex_unlock(&nv_rs_rmapi_lock);
-    if (owner && nv_rs_runtime_engines()) {
-        result = nv_rs_gpu_owner_runtime_start(owner);
+    if (owner) {
+        /* The reference keeps runtime_lock valid if a remove frees the owner meanwhile. */
+        result = nv_rs_runtime_engines() ? nv_rs_gpu_owner_runtime_start(owner) : 0;
+        nv_rs_gpu_owner_put(owner);
         if (result) {
             kfree(context);
             return result;
         }
     }
     mutex_lock(&nv_rs_rmapi_lock);
-    result = node->live ? nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, gpu) : -ENODEV;
+    /* The same GPU as above: a remove (and a new GPU on this minor) in between fails it. */
+    result = node->live && node->generation == generation
+                 ? nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, gpu) : -ENODEV;
     context->generation = node->generation;
     if (!result)
         nv_rs_rmapi_read_attach_registers(node, gpu);
@@ -1723,9 +1732,14 @@ int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *o
                                   pdev->bus->number, PCI_SLOT(pdev->devfn));
     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
         unsigned long flags;
+        struct nv_rs_gpu_owner *old;
+        nv_rs_gpu_owner_get(owner); /* the node's reference, dropped at remove */
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+        old = nv_rs_rmapi_gpu_nodes[minor].owner;
         nv_rs_rmapi_gpu_nodes[minor].owner = owner;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+        if (old)
+            nv_rs_gpu_owner_put(old);
         minor = 0;
     } else {
         minor = -ENOENT;
@@ -1768,8 +1782,10 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev)
         minor = -1;
     }
     mutex_unlock(&nv_rs_rmapi_lock);
-    if (owner)
-        nv_rs_gpu_owner_runtime_stop(owner);
+    if (owner) {
+        nv_rs_gpu_owner_runtime_retire(owner);
+        nv_rs_gpu_owner_put(owner); /* the node's reference */
+    }
     nv_rs_rmapi_allocs_unmap_dev(&pdev->dev);
     nv_rs_uvm_unmap_gpu_dev(&pdev->dev);
     if (minor >= 0) {
@@ -1798,23 +1814,30 @@ int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id)
 
     if (!nv_rs_rmapi_state)
         return -ENODEV;
+    unsigned int generation = 0;
     mutex_lock(&nv_rs_rmapi_lock);
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
-    if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live)
+    if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
         owner = nv_rs_rmapi_gpu_nodes[minor].owner;
-    else
+        generation = nv_rs_rmapi_gpu_nodes[minor].generation;
+        if (owner)
+            nv_rs_gpu_owner_get(owner);
+    } else {
         minor = -ENODEV;
+    }
     mutex_unlock(&nv_rs_rmapi_lock);
     if (minor < 0)
         return minor;
-    if (owner && nv_rs_runtime_engines()) {
-        result = nv_rs_gpu_owner_runtime_start(owner);
+    if (owner) {
+        result = nv_rs_runtime_engines() ? nv_rs_gpu_owner_runtime_start(owner) : 0;
+        nv_rs_gpu_owner_put(owner);
         if (result)
             return result;
     }
     mutex_lock(&nv_rs_rmapi_lock);
     node = &nv_rs_rmapi_gpu_nodes[minor];
-    result = node->live ? nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, (u32)minor) : -ENODEV;
+    result = node->live && node->generation == generation
+                 ? nv_rs_rmapi_gpu_open(nv_rs_rmapi_state, (u32)minor) : -ENODEV;
     if (!result)
         nv_rs_rmapi_read_attach_registers(node, (u32)minor);
     mutex_unlock(&nv_rs_rmapi_lock);
@@ -1918,6 +1941,11 @@ void nv_rs_rmapi_node_exit(void)
                     nv_rs_rmapi_gpu_nodes[gpu].release(nv_rs_rmapi_gpu_nodes[gpu].cookie);
                 nv_rs_rmapi_gpu_nodes[gpu].read32 = NULL;
                 nv_rs_rmapi_gpu_nodes[gpu].release = NULL;
+                if (nv_rs_rmapi_gpu_nodes[gpu].owner) {
+                    nv_rs_gpu_owner_runtime_retire(nv_rs_rmapi_gpu_nodes[gpu].owner);
+                    nv_rs_gpu_owner_put(nv_rs_rmapi_gpu_nodes[gpu].owner); /* the node's */
+                    nv_rs_rmapi_gpu_nodes[gpu].owner = NULL;
+                }
             }
         }
     }

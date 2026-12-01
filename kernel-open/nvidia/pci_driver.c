@@ -155,10 +155,12 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
 
     /* Notify modeset first (nv.c:4527), then quiesce runtime engines/channels. */
     nv_rs_modeset_notify_suspend(gpu_id);
-    if (nv_rs_gpu_pm_verify_alive(gpu) == 0)
-        nv_rs_gpu_owner_runtime_stop(owner);
-    else
+    if (nv_rs_gpu_pm_verify_alive(gpu) == 0) {
+        nv_rs_gpu_owner_runtime_suspend(owner);
+    } else {
         dev_warn(dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
+        nv_rs_gpu_owner_runtime_block(owner);
+    }
 
     pci_save_state(pdev);
     pci_disable_device(pdev);
@@ -198,8 +200,9 @@ static int nv_rs_pm_do_resume(struct device *dev)
         dev_err(dev, "GPU BAR0 PMC_BOOT_0 verification failed on PM resume (%d)\n", error);
         return -EIO;
     }
+    /* Restarts only a runtime the suspend stopped (owner state, not the global setting). */
     if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
-        error = nv_rs_gpu_owner_runtime_start(owner);
+        error = nv_rs_gpu_owner_runtime_resume(owner);
         if (error) {
             dev_err(dev, "runtime engine bring-up failed on PM resume (%d)\n", error);
             return -EIO;
@@ -241,6 +244,8 @@ static int nv_rs_pmops_freeze(struct device *dev)
     return error ? -EIO : 0;
 }
 
+/* As in NVIDIA's nv_pmops_thaw: nothing. The image is written and poweroff follows (or, if
+ * hibernation is aborted, the GPU stays suspended until restore, as with NVIDIA's driver). */
 static int nv_rs_pmops_thaw(struct device *dev)
 {
     (void)dev;
@@ -266,6 +271,10 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
 
     if (!owner)
         return 0;
+    /* A running runtime holds a runtime-PM reference, so this is not expected; never stop
+     * it here (see nv_rs_gpu_owner_runtime_running). */
+    if (nv_rs_gpu_owner_runtime_running(owner))
+        return -EBUSY;
     decision = nv_rs_gpu_pm_runtime_suspend(nv_rs_gpu_owner_state(owner),
                                             nv_rs_runtime_engines());
     if (decision == -EAGAIN)
@@ -273,7 +282,6 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     if (decision < 0)
         return -EIO;
     if (decision == 1) {
-        nv_rs_gpu_owner_runtime_stop(owner);
         pci_save_state(pdev);
         pci_disable_device(pdev);
         pci_set_power_state(pdev, PCI_D3hot);
@@ -304,10 +312,10 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
         pci_set_master(pdev);
         if (nv_rs_gpu_pm_verify_alive(gpu))
             return -EIO;
-        if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
-            if (nv_rs_gpu_owner_runtime_start(owner))
-                return -EIO;
-        }
+        /* Runtime suspend never stopped the runtime, so there is nothing to restart: the
+         * next open starts it (nv_rs_gpu_owner_runtime_start). Starting it here would wait
+         * on a thread that waits for this resume. */
+        (void)flags;
     }
     return 0;
 }

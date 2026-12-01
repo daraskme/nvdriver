@@ -26,6 +26,7 @@ void nv_rs_rm_api_lock(void);
 void nv_rs_rm_api_unlock(void);
 void nv_rs_gsp_sessions_lock(void);
 void nv_rs_gsp_sessions_unlock(void);
+bool nv_rs_gsp_session_fatal(u32 gpu_id);
 unsigned long nv_rs_gpu_registry_lock(void);
 void nv_rs_gpu_registry_unlock(unsigned long flags);
 size_t nv_rs_gpu_state_size(void);
