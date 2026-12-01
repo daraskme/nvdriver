@@ -1726,6 +1726,31 @@ pub struct GspArgumentsCached {
 }
 
 impl GspArgumentsCached {
+    /// Zeroes every field in place (no whole-struct copy, for the kernel's no-`memset` rule).
+    pub fn clear(&mut self) {
+        let mq = &mut self.message_queue;
+        mq.shared_mem_phys_addr = 0;
+        mq.page_table_entry_count = 0;
+        mq.cmd_queue_offset = 0;
+        mq.stat_queue_offset = 0;
+        mq.queue_element_hdr_size = 0;
+        mq.queue_element_size_min = 0;
+        mq.queue_element_size_max = 0;
+        mq.queue_header_align = 0;
+        mq.queue_element_align = 0;
+        self.sr.old_level = 0;
+        self.sr.flags = 0;
+        self.sr.in_pm_transition = false;
+        self.gpu_instance = 0;
+        self.dmem_stack = false;
+        self.profiler.pa = 0;
+        self.profiler.size = 0;
+        self.sysmem_heap.pa = 0;
+        self.sysmem_heap.size = 0;
+        self.rm_state_monitor_buffer.pa = 0;
+        self.rm_state_monitor_buffer.size = 0;
+    }
+
     /// Size for `abi`; R620's layout is not modelled (`BadVersion`).
     pub const fn encoded_len(abi: GspAbiVersion) -> Result<usize, Error> {
         match abi {

@@ -16,8 +16,8 @@
 use super::gsp_boot::{bootstrap_riscv_os_early, GspBootstrapClass, GspRiscvBootstrapArgs};
 use super::gsp_msgq::{GspMsgQueue, QueueMemory, GSP_QUEUE_ELEMENT_SIZE_MAX, NV_ERR_BUSY_RETRY};
 use super::gsp_rpc::{
-    event, ContinuationAssembler, ContinuationSplitter, GspAbiVersion, GspPostNocatRecord,
-    RpcHeader, MSG_ELEM_HEADER_BYTES, NV_PGSP_QUEUE_HEAD_0, RPC_HEADER_BYTES,
+    event, func, ContinuationSplitter, GspAbiVersion, GspPostNocatRecord, RpcHeader,
+    MSG_ELEM_HEADER_BYTES, NV_PGSP_QUEUE_HEAD_0, RPC_HEADER_BYTES,
 };
 use super::gsp_sequencer::SequencerHost;
 use super::gsp_transport::{
@@ -37,6 +37,15 @@ pub const NV_ERR_TIMEOUT: NvStatus = NvStatus(0x65);
 
 /// Polls of 10 us while the command queue is full (`GspMsgQueueSendCommand` waits 1 s).
 const SEND_BUSY_POLLS: u32 = 100_000;
+/// Polls of 10 us for GSP to create its status queue (`GspStatusQueueInit`: 4 s).
+const STATUS_QUEUE_LINK_POLLS: u32 = 400_000;
+
+/// Byte copy that does not lower to `memcpy` (kernel module gate).
+fn copy_bytes(dst: &mut [u8], src: &[u8]) {
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d = core::hint::black_box(s);
+    }
+}
 
 /// Everything a host needs for the msgq transport: BAR0 registers, sequencer callbacks and
 /// the shared queue buffer.
@@ -59,13 +68,14 @@ pub struct GspRpcChannel {
 impl GspRpcChannel {
     /// Only the legacy framing runs over this transport.
     pub const fn new(
-        queue: GspMsgQueue,
+        mut queue: GspMsgQueue,
         abi: GspAbiVersion,
         max_poll_iters: u32,
     ) -> Result<Self, NvStatus> {
         if abi.uses_mctp() {
             return Err(NvStatus::NOT_SUPPORTED);
         }
+        queue.rx_seq_before_release = matches!(abi, GspAbiVersion::R595);
         Ok(Self {
             queue,
             abi,
@@ -78,6 +88,27 @@ impl GspRpcChannel {
             fatal: false,
             max_poll_iters,
         })
+    }
+
+    /// Re-initialises every field except `queue` in place (for a channel in kernel heap
+    /// memory; see [`GspMsgQueue::init_in_place`] for the queue).
+    pub fn reset_in_place(
+        &mut self,
+        abi: GspAbiVersion,
+        max_poll_iters: u32,
+    ) -> Result<(), NvStatus> {
+        if abi.uses_mctp() {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        self.abi = abi;
+        self.rpc_sequence = 0;
+        self.stats.sequencer_cmds_executed = 0;
+        self.stats.nocat_records_seen = 0;
+        self.stats.last_nocat = None;
+        self.fatal = false;
+        self.max_poll_iters = max_poll_iters;
+        self.queue.rx_seq_before_release = abi == GspAbiVersion::R595;
+        Ok(())
     }
 
     /// `_kgspRpcSendMessage`: one queue message, then the doorbell.
@@ -123,24 +154,55 @@ impl GspRpcChannel {
             .map(|_| ())
     }
 
+    /// `rpcRecvPoll(expectedFunc, expectedSequence)`: waits for that reply. Events are handled
+    /// in line; any other message (e.g. a late reply to an RPC that already timed out) is
+    /// ignored, as `_kgspProcessRpcEvent` logs and drops it. The reply stays in `scratch`.
+    fn wait_reply<H: MsgqHost>(
+        &mut self,
+        host: &mut H,
+        scratch: &mut [u8],
+        function: u32,
+        sequence: u32,
+    ) -> Result<(RpcHeader, usize), NvStatus> {
+        for _ in 0..self.max_poll_iters.max(1) {
+            match self.receive(host, scratch)? {
+                Some((rpc, plen)) => {
+                    if rpc.function == function && rpc.sequence == sequence {
+                        return Ok((rpc, plen));
+                    }
+                    if rpc.function >= event::FIRST_EVENT {
+                        let p = GSP_MSGQ_PAYLOAD_OFFSET;
+                        self.handle_event(host, &rpc, &scratch[p..p + plen])?;
+                    }
+                }
+                None => host.delay_us(10),
+            }
+        }
+        Err(NV_ERR_TIMEOUT)
+    }
+
     /// `_issueRpcLarge`: sends the primary message and any `CONTINUATION_RECORD`s, each with
-    /// the next `pRpc->sequence`. Returns the first sequence (the one the reply carries).
+    /// the next `pRpc->sequence`, which is consumed before each send attempt (as
+    /// `_kgspRpcSendMessage` does), so a failed send never lets a later RPC reuse a number.
+    /// Returns the first sequence (the one the reply carries) and the number of messages sent.
     pub fn send_large<H: MsgqHost>(
         &mut self,
         host: &mut H,
         scratch: &mut [u8],
         function: u32,
         payload: &[u8],
-    ) -> Result<u32, NvStatus> {
+    ) -> Result<(u32, u32), NvStatus> {
         let first = self.rpc_sequence;
         let mut splitter =
             ContinuationSplitter::new(function, payload, first, 0, GSP_MSGQ_MAX_RPC_BYTES)
                 .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        let mut sent = 0u32;
         while let Some((hdr, chunk)) = splitter.next_chunk() {
+            self.rpc_sequence = hdr.sequence.wrapping_add(1);
             self.send_message(host, scratch, &hdr, chunk)?;
-            self.rpc_sequence = self.rpc_sequence.wrapping_add(1);
+            sent += 1;
         }
-        Ok(first)
+        Ok((first, sent))
     }
 
     /// `GspMsgQueueReceiveStatus`: the next message, with its payload at
@@ -218,28 +280,28 @@ impl GspRpcChannel {
             return Err(NV_ERR_RESET_REQUIRED);
         }
         self.drain_events(host, scratch)?;
-        let first = self.send_large(host, scratch, function, tx_payload)?;
+        let (first, sent) = self.send_large(host, scratch, function, tx_payload)?;
         let cap = expected_rx_len.min(rx_out.len());
-        let mut asm = ContinuationAssembler::new(function, first, cap);
-        for _ in 0..self.max_poll_iters.max(1) {
-            match self.receive(host, scratch)? {
-                Some((rpc, plen)) => {
-                    let p = GSP_MSGQ_PAYLOAD_OFFSET;
-                    if rpc.function >= event::FIRST_EVENT {
-                        self.handle_event(host, &rpc, &scratch[p..p + plen])?;
-                        continue;
-                    }
-                    if asm
-                        .push(&rpc, &scratch[p..p + plen], rx_out)
-                        .map_err(|_| NvStatus(0x25))?
-                    {
-                        return Ok((asm.primary_status(), asm.received_bytes()));
-                    }
-                }
-                None => host.delay_us(10),
-            }
+        let p = GSP_MSGQ_PAYLOAD_OFFSET;
+        // The primary reply carries the first sequence.
+        let (reply, plen) = self.wait_reply(host, scratch, function, first)?;
+        let status = NvStatus(reply.rpc_result);
+        let mut got = plen.min(cap);
+        copy_bytes(&mut rx_out[..got], &scratch[p..p + got]);
+        // A request that went out in several records gets its reply back the same way
+        // (`_issueRpcLarge`, bidirectional with recordCount > 0): one CONTINUATION_RECORD per
+        // extra request record, on the following sequences, until the buffer is full.
+        let mut seq = first;
+        let mut records = sent.saturating_sub(1);
+        while records > 0 && got < cap {
+            seq = seq.wrapping_add(1);
+            let (_, plen) = self.wait_reply(host, scratch, func::CONTINUATION_RECORD, seq)?;
+            let take = plen.min(cap - got);
+            copy_bytes(&mut rx_out[got..got + take], &scratch[p..p + take]);
+            got += take;
+            records -= 1;
         }
-        Err(NV_ERR_TIMEOUT)
+        Ok((status, got))
     }
 
     /// `kgspWaitForRmInitDone`: waits for `GSP_INIT_DONE` with RPC sequence 0
@@ -286,13 +348,6 @@ impl GspRpcChannel {
     }
 }
 
-/// Result of [`execute_gsp_boot_msgq`].
-#[derive(Clone, Copy, Debug)]
-pub struct GspMsgqBootOutcome {
-    pub plan: GspBootPlan,
-    pub init_done: InitDoneSummary,
-}
-
 /// Boots GSP-RM over the shared-memory queues. The caller has already:
 /// - initialised `channel.queue` on the shared buffer ([`GspMsgQueue::init`]);
 /// - written the libos boot arguments, whose `RMARGS` → `GSP_ARGUMENTS_CACHED` carries the
@@ -301,7 +356,8 @@ pub struct GspMsgqBootOutcome {
 /// Sends `GSP_SET_SYSTEM_INFO` and `SET_REGISTRY` asynchronously before GSP starts (NVIDIA
 /// "stuffs them into the message queue before the GSP is booted"), starts GSP with the libos
 /// argument address in `NV_PGSP_FALCON_MAILBOX0/1`, links the status queue once GSP has
-/// created it, and waits for `GSP_INIT_DONE`.
+/// created it, and waits for `GSP_INIT_DONE`. Returns its `bIsD3Hot` (R595); the event
+/// counters are in `channel.stats`.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_gsp_boot_msgq<H: MsgqHost>(
     host: &mut H,
@@ -312,7 +368,7 @@ pub fn execute_gsp_boot_msgq<H: MsgqHost>(
     scratch: &mut [u8],
     system_info: &[u8],
     registry: &[u8],
-) -> Result<GspMsgqBootOutcome, NvStatus> {
+) -> Result<Option<bool>, NvStatus> {
     if plan.abi != channel.abi || plan.abi.uses_mctp() {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -344,9 +400,11 @@ pub fn execute_gsp_boot_msgq<H: MsgqHost>(
         },
     )?;
 
-    // GspStatusQueueInit: GSP creates its TX (status) queue during init; retry the link.
+    // GspStatusQueueInit: GSP creates its TX (status) queue during init; retry the link for
+    // up to 4 s (its silicon timeout). NVIDIA also runs kgspHealthCheck while waiting, which
+    // is not ported.
     let mut linked = false;
-    for _ in 0..cfg.max_poll_iters.max(1) {
+    for _ in 0..STATUS_QUEUE_LINK_POLLS {
         if channel.queue.link_status_queue(host).is_ok() {
             linked = true;
             break;
@@ -356,8 +414,7 @@ pub fn execute_gsp_boot_msgq<H: MsgqHost>(
     if !linked {
         return Err(NV_ERR_TIMEOUT);
     }
-    let init_done = channel.wait_init_done(host, scratch)?;
-    Ok(GspMsgqBootOutcome { plan, init_done })
+    Ok(channel.wait_init_done(host, scratch)?.d3_hot)
 }
 
 #[cfg(test)]
@@ -506,6 +563,7 @@ mod tests {
             gsp: Gsp {
                 q: GspMsgQueue {
                     endpoint: MsgqEndpoint::new(0, 0, 0, 0),
+                    rx_seq_before_release: false,
                     tx_seq: 0,
                     rx_seq: 0,
                 },
@@ -580,7 +638,7 @@ mod tests {
             &registry,
         )
         .unwrap();
-        assert_eq!(out.init_done.d3_hot, Some(true));
+        assert_eq!(out, Some(true));
         // Both async RPCs carried header sequence 0 and went out as queue messages 0 and 1.
         assert_eq!(
             host.gsp.seen,
@@ -731,5 +789,79 @@ mod tests {
             ),
             Err(NV_ERR_RESET_REQUIRED)
         );
+    }
+
+    /// A request that fits one message gets one reply: its rpc_result comes back at once even
+    /// when it is shorter than the caller's buffer, and a late reply for another sequence that
+    /// arrives first is ignored.
+    #[test]
+    fn single_record_rpc_returns_on_its_reply_and_skips_unrelated_ones() {
+        let (mut host, layout, mut ch) = setup(GspAbiVersion::R595);
+        let mut scratch = vec![0u8; GSP_MSGQ_SCRATCH_BYTES];
+        host.gsp_boot(&layout, &[]);
+        ch.queue.link_status_queue(&mut host).unwrap();
+        host.responder = Some(|gsp, mem, rpc, _payload| {
+            // A stale reply to some earlier RPC first, then the real (failing) one.
+            gsp_send(
+                gsp,
+                mem,
+                rpc.function,
+                rpc.sequence.wrapping_add(7),
+                &[9; 4],
+            );
+            let mut s = vec![0u8; GSP_MSGQ_SCRATCH_BYTES];
+            let mut hdr = RpcHeader::request(rpc.function, 8, rpc.sequence, 0);
+            hdr.rpc_result = 0x1f;
+            hdr.rpc_result_private = 0;
+            gsp.q.send(&mut Buf(mem), &mut s, &hdr, &[0xab; 8]).unwrap();
+        });
+        let mut out = vec![0u8; 0x100];
+        let (st, n) = ch
+            .call(
+                &mut host,
+                &mut scratch,
+                func::GSP_RM_CONTROL,
+                &[1, 2, 3, 4],
+                &mut out,
+                0x100,
+            )
+            .unwrap();
+        assert_eq!((st, n), (NvStatus(0x1f), 8));
+        assert_eq!(&out[..8], &[0xab; 8]);
+    }
+
+    /// A record whose RPC header does not decode is still released, so the next message is
+    /// read normally instead of the bad one being re-read forever.
+    #[test]
+    fn an_undecodable_record_is_released() {
+        use crate::gpu::gsp_rpc::message_checksum;
+        let (mut host, layout, mut ch) = setup(GspAbiVersion::R595);
+        let mut scratch = vec![0u8; GSP_MSGQ_SCRATCH_BYTES];
+        host.gsp_boot(
+            &layout,
+            &[
+                (event::UCODE_LIBOS_PRINT, 0, &[]),
+                (event::GSP_INIT_DONE, 0, &[1]),
+            ],
+        );
+        // Corrupt the first status-queue record's RPC signature and re-seal its checksum.
+        let e = layout.statq_offset + 0x1000;
+        host.mem[e + MSG_ELEM_HEADER_BYTES + 4] ^= 0xff;
+        host.mem[e + 0x20..e + 0x24].copy_from_slice(&[0; 4]);
+        let len = (MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES + 7) & !7;
+        let sum = message_checksum(&host.mem[e..e + len]);
+        host.mem[e + 0x20..e + 0x24].copy_from_slice(&sum.to_le_bytes());
+        ch.queue.link_status_queue(&mut host).unwrap();
+        assert!(ch.receive(&mut host, &mut scratch).is_err());
+        let (rpc, _) = ch.receive(&mut host, &mut scratch).unwrap().unwrap();
+        assert_eq!(rpc.function, event::GSP_INIT_DONE);
+    }
+
+    #[test]
+    fn rx_sequence_release_order_follows_the_abi() {
+        let (_, _, ch580) = setup(GspAbiVersion::R580);
+        let (_, _, ch595) = setup(GspAbiVersion::R595);
+        assert!(!ch580.queue.rx_seq_before_release);
+        assert!(ch595.queue.rx_seq_before_release);
     }
 }

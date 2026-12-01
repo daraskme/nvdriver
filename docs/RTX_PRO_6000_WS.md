@@ -131,42 +131,68 @@ and `595.99.02`):
    against the budget, for example with
    `NV_RS_GSP_CONTAINER=/lib/firmware/nvidia/595.99.02/gsp_ga10x.bin`.
 
-### Protocol gaps shared by R580 and R595 (found while reviewing R595)
+### GSP transport: now NVIDIA's shared-memory msgq (R580/R595)
 
-None of these is new in 595. The current GSP path diverges from NVIDIA's CPU-RM in both releases
-(checked against `kernel_gsp.c` / `message_queue_cpu.c` / `rpc.c` of both tags):
+The kernel boot and RPC path for the legacy framing (R580, R595) now runs over a port of NVIDIA's
+`msgq` shared-memory queues (`src/nvidia/src/gpu/gsp_msgq.rs`, `gsp_msgq_rpc.rs`) and libos
+boot arguments (`gsp_libos.rs`). That fixes three gaps the R595 review found in the old transport.
+None of the three was new in 595; the old transport had them in both releases:
 
-- **Queue doorbell.** NVIDIA advances the shared-memory `msgq` `writePtr` and writes `0` to the
-  BAR0 queue HEAD as a notification. nvdriver writes the new page index to HEAD and reads the
-  receive position from BAR0. NVIDIA's default queues are also much larger (256 KiB each
-  against nvdriver's 16 KiB, with an 8 KiB receive scratch).
-- **Sequence numbers.** NVIDIA checks each element's `seqNum` against `rxSeqNum`. nvdriver
-  does not, so a stale but correctly checksummed message could be processed twice. (595 also
-  advances `rxSeqNum` when marking a message consumed fails; 580 does not.) The queue
-  element's `seqNum` and the RPC header's `sequence` are separate counters. NVIDIA sends the
-  short asynchronous boot RPCs with RPC `sequence` 0, and 580 also waits for `GSP_INIT_DONE`
-  with sequence 0. nvdriver enforces that only under R595.
-- **libos arguments.** The Turing mailbox should point at a `LibosMemoryRegionInitArgument[]`
-  whose `RMARGS` entry points at `GSP_ARGUMENTS_CACHED`. nvdriver passes the WPR-meta address.
-  NVIDIA also queues the initial RPCs (`GSP_SET_SYSTEM_INFO`, packed `SET_REGISTRY`) at a
-  specific point in each chip's boot (on Turing, after Booter load and before the
-  `FALCON_OS` write).
-- **Session locking.** A session becomes visible to ioctls (`install`) before boot finishes its
-  post-boot `SET_REGISTRY`, and nothing serialises send, receive and teardown on one session.
-  Two RPCs in flight on the same session can consume each other's replies. Since the R595 work
-  that includes the pre-send event drain dropping another caller's reply as stale. A teardown
-  can also free a workspace another caller is still using.
+- ~~**Queue doorbell.**~~ The command and status queues live in one shared buffer laid out as
+  page table + 256 KiB + 256 KiB (`GspQueueLayout`, `_getMsgQueueParams`). Positions are the
+  `writePtr`/`readPtr` words in the shared `msgqTxHeader`/`msgqRxHeader`, with
+  `MSGQ_FLAGS_SWAP_RX` placement. `NV_PGSP_QUEUE_HEAD` is only written with `0` as a doorbell.
+- ~~**Sequence numbers.**~~ Element `seqNum` (`txSeqNum`/`rxSeqNum`) and the RPC header
+  `sequence` are separate:
+  - On receive, `seqNum` is checked, stale messages are skipped with extra retries, and
+    `rxSeqNum` advances on every path (`GspMsgQueueReceiveStatus`).
+  - Synchronous RPCs get `pRpc->sequence++`, and so does each `CONTINUATION_RECORD` of
+    `_issueRpcLarge` (fragments up to `maxRpcSize`, 64 KiB − 0x30). Asynchronous RPCs get 0.
+  - `GSP_INIT_DONE` must carry sequence 0 under both R580 and R595.
+- ~~**libos arguments.**~~ MAILBOX0/1 now point at a `LibosMemoryRegionInitArgument[]` page:
+  per-task log buffers (libos2: `LOGINIT`, `LOGRM`; libos3 adds the rest plus `LOGKRNL`), then
+  `RMARGS` → `GSP_ARGUMENTS_CACHED`, whose `messageQueueInitArguments` gives GSP-RM the queue
+  location. `GSP_SET_SYSTEM_INFO` and the packed `SET_REGISTRY` are queued before GSP starts,
+  and `SET_REGISTRY` is no longer repeated after boot. NVIDIA queues them after Booter load on
+  Turing; nvdriver has no Booter step (see below).
+
+R620 boot is refused (`-EOPNOTSUPP`). Its MCTP framing has not been ported to the msgq
+transport, and the old BAR0-indexed ring did not match NVIDIA's protocol in any release.
+
+### Remaining gaps (R580/R595)
+
+- **Boot completion.** After `GSP_INIT_DONE`, NVIDIA sends `SET_GUEST_SYSTEM_INFO` (version
+  handshake: driver version, branch and title strings, VGX version, retried with the host's VGX
+  version) and `SET_GUEST_SYSTEM_INFO_EXT`. It then sends a synchronous `GET_GSP_STATIC_INFO`
+  with a full-size buffer (0x700 / 0x638). The new boot stops at `GSP_INIT_DONE`, so the session
+  has none of that state.
+- **`GSP_SET_SYSTEM_INFO` contents.** It is the full-size structure, but every field is zero
+  (no BAR addresses, PCI IDs, `maxUserVa`, `hostPageSize`).
+- **Turing cold boot (blocking).** NVIDIA's `kgspBootstrap_TU102` order is: FRTS (when
+  needed), RISC-V reset, the libos MAILBOX address, SEC2 Booter Load, the initial RPCs, then
+  `FALCON_OS = appVersion`, then a start check. nvdriver queues the RPCs, writes the MAILBOX and
+  `FALCON_OS = 0`, and waits. Without Booter, GSP never starts on real hardware, and the boot
+  times out waiting for the status queue (4 s, without NVIDIA's `kgspHealthCheck`).
+- **Hopper/Blackwell boot arguments.** The `Gh100Blackwell` bootstrap writes the WPR-meta address
+  to the MAILBOX. NVIDIA builds FMC boot parameters, puts the libos address in their
+  `bootArgsOffset`, and writes the FMC-parameter address to the MAILBOX. (Not reachable yet:
+  those families have no bundled bootloader, so boot stops earlier.)
+- **Session locking.** Nothing serialises send, receive and teardown on one session. `install`
+  marks a slot active before filling it, and first-open runs outside the RMAPI mutex.
+  `session_is_fatal` now reads the engine through the session's workspace. Two RPCs in flight on the same session can
+  consume each other's replies, and the pre-send event drain drops another caller's reply as
+  stale. A teardown can also free a workspace another caller is still using.
+- **Multi-GPU routing.** `forward_escape` is called with GPU 0, which means "first active
+  session", so with several GPUs an ioctl can reach the wrong one. This was already the case
+  before these changes.
+- **GSP instance.** `GSP_ARGUMENTS_CACHED.gpuInstance` is 0; NVIDIA uses the RM GPU instance.
 - **Event delivery.** NVIDIA handles GSP events in its interrupt bottom half. nvdriver sees them
-  only while a boot or RPC is polling (and in the pre-send drain, which reads at most one
-  ring's worth). A fatal event that arrives while the GPU is idle is found at the next RPC.
-- **Kernel-side tests.** The `#[cfg(test)]` code in `src/nvidia/kernel/gsp_bringup.rs` is not
-  built by `cargo test` or `tools/validate_all.sh`, and it no longer matches current
-  signatures. Its RPC round-trip mock also publishes the reply before the request, which the
-  pre-send drain would now consume. All GSP tests that actually run are in the core crate.
-- **Boot completion.** After `GSP_INIT_DONE`, NVIDIA negotiates with `SET_GUEST_SYSTEM_INFO` and
-  sends `GET_GSP_STATIC_INFO` with a full-size (0x638 in 595) buffer, then waits for the reply.
-  nvdriver sends an empty request plus `GSP_INIT_POST_OBJGPU`, which is marked deprecated in
-  both releases, and reports `Ready` without checking any reply.
+  only while a boot or RPC is polling and in the pre-send drain. A fatal event that arrives
+  while idle is found at the next RPC.
+- **Runtime verification.** The new transport is checked by core-crate tests against a simulated
+  GSP endpoint and by the kernel build and ABI audit. It has never run against real GSP-RM.
+  The `#[cfg(test)]` code in `src/nvidia/kernel/gsp_bringup.rs` is not built by `cargo test` or
+  `tools/validate_all.sh` and is stale (it still uses the old ring transport).
 
 ## 580.178.04 → 595.99.02 GSP deltas (compiler-exact)
 
@@ -232,12 +258,11 @@ re-applies 300 W over any limit set with `tune-stock.sh`.
 4. Add GB20x boot ucode and port the FSP Chain-of-Trust boot (GH100 base plus GB100/GB202
    overrides), with mock-BAR0 tests in the style of `tools/mock_gv100_diff.py`.
 5. Add a per-session lock over send, receive and teardown, publish a session only after its
-   boot completes, and process GSP events from the interrupt path. Then close the other
-   shared protocol gaps above: shared-memory queue pointers and doorbell, `seqNum`
-   checks, `LibosMemoryRegionInitArgument` + `RMARGS` → `GSP_ARGUMENTS_CACHED`, the real
-   `GspSystemInfo` / `SET_REGISTRY` in NVIDIA's order, `SET_GUEST_SYSTEM_INFO`, and a checked
-   `GET_GSP_STATIC_INFO` reply (`GspStaticInfoHandles`). For R595, also port
-   `GSP_LOAD_EXEC_GENERIC_BOOTLOADER` / `GSP_LOAD_EXEC_HS_BINARY`.
+   boot completes, and process GSP events from the interrupt path. Then close the remaining
+   gaps above. The msgq transport, `seqNum` checks and libos arguments are done. Still to do:
+   the real `GspSystemInfo` contents, `SET_GUEST_SYSTEM_INFO` (+ `_EXT`), a checked
+   `GET_GSP_STATIC_INFO` reply (`GspStaticInfoHandles`), the Turing Booter/FRTS step, and,
+   for R595, `GSP_LOAD_EXEC_GENERIC_BOOTLOADER` / `GSP_LOAD_EXEC_HS_BINARY`.
 6. Model the 595 userspace ABI (`nvos.h`, RM control parameter changes) before pairing
    `gsp_abi=595` with 595 userspace.
 7. Run live tests only where a GB202 failure cannot take the host's console or management

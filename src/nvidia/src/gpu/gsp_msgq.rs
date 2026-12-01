@@ -77,6 +77,21 @@ pub trait QueueMemory {
     }
 }
 
+/// Zero source for clearing shared memory without a stack array (which would lower to `memset`,
+/// rejected by the kernel module gate).
+pub static ZERO_BLOCK: [u8; 256] = [0; 256];
+
+/// Writes `len` zero bytes at `offset`.
+pub fn zero_fill(mem: &mut impl QueueMemory, offset: usize, len: usize) -> Result<(), NvStatus> {
+    let mut off = 0;
+    while off < len {
+        let n = (len - off).min(ZERO_BLOCK.len());
+        mem.write(offset + off, &ZERO_BLOCK[..n])?;
+        off += n;
+    }
+    Ok(())
+}
+
 const fn align_up(v: usize, align: usize) -> usize {
     (v + align - 1) & !(align - 1)
 }
@@ -96,6 +111,18 @@ pub struct MsgqTxHeader {
 
 impl MsgqTxHeader {
     pub const WRITE_PTR_OFFSET: usize = MSGQ_TX_WRITE_PTR_OFFSET;
+
+    /// Zeroes every field in place (no whole-struct copy, for the kernel's no-`memset` rule).
+    pub fn clear(&mut self) {
+        self.version = 0;
+        self.size = 0;
+        self.msg_size = 0;
+        self.msg_count = 0;
+        self.write_ptr = 0;
+        self.flags = 0;
+        self.rx_hdr_off = 0;
+        self.entry_off = 0;
+    }
 
     pub fn encode(&self) -> [u8; MSGQ_TX_HEADER_BYTES] {
         let mut b = [0u8; MSGQ_TX_HEADER_BYTES];
@@ -192,6 +219,37 @@ impl GspQueueLayout {
         Ok(())
     }
 
+    /// [`Self::init_arguments`] written field by field into `out`.
+    pub fn fill_init_arguments(
+        &self,
+        out: &mut MessageQueueInitArguments,
+        shared_mem_pa: u64,
+        abi: GspAbiVersion,
+    ) {
+        out.shared_mem_phys_addr = shared_mem_pa;
+        out.page_table_entry_count = self.page_table_entry_count;
+        out.cmd_queue_offset = self.cmdq_offset as u64;
+        out.stat_queue_offset = self.statq_offset as u64;
+        let r595 = abi == GspAbiVersion::R595;
+        out.queue_element_hdr_size = if r595 {
+            MSG_ELEM_HEADER_BYTES as u64
+        } else {
+            0
+        };
+        out.queue_element_size_min = if r595 {
+            GSP_QUEUE_ELEMENT_SIZE_MIN as u64
+        } else {
+            0
+        };
+        out.queue_element_size_max = if r595 {
+            GSP_QUEUE_ELEMENT_SIZE_MAX as u64
+        } else {
+            0
+        };
+        out.queue_header_align = if r595 { GSP_QUEUE_HEADER_ALIGN } else { 0 };
+        out.queue_element_align = if r595 { GSP_QUEUE_ELEMENT_ALIGN } else { 0 };
+    }
+
     /// `messageQueueInitArguments` for `GSP_ARGUMENTS_CACHED` (`kgspPopulateGspRmInitArgs`):
     /// `sharedMemPhysAddr` is page-table entry 0, i.e. the device address of the buffer start.
     pub const fn init_arguments(
@@ -281,6 +339,27 @@ impl MsgqEndpoint {
             write_incoming: None,
             write_outgoing: None,
         }
+    }
+
+    /// Re-initialises every field in place (see [`MsgqTxHeader::clear`]).
+    pub fn reset(&mut self, tx_base: usize, tx_size: usize, rx_base: usize, rx_size: usize) {
+        self.tx_base = tx_base;
+        self.tx_size = tx_size;
+        self.rx_base = rx_base;
+        self.rx_size = rx_size;
+        self.tx.clear();
+        self.tx_read_ptr = 0;
+        self.tx_free = 0;
+        self.tx_linked = false;
+        self.rx.clear();
+        self.rx_read_ptr = 0;
+        self.rx_avail = 0;
+        self.rx_linked = false;
+        self.rx_swapped = false;
+        self.read_incoming = None;
+        self.read_outgoing = None;
+        self.write_incoming = None;
+        self.write_outgoing = None;
     }
 
     /// The CPU-RM endpoint for `layout`: TX = command queue, RX = status queue.
@@ -542,6 +621,9 @@ impl MsgqEndpoint {
 #[derive(Clone, Copy, Debug)]
 pub struct GspMsgQueue {
     pub endpoint: MsgqEndpoint,
+    /// 595 advances `rxSeqNum` before releasing a received message, so even when releasing it
+    /// fails; 580 advances it only after a successful release.
+    pub rx_seq_before_release: bool,
     /// `txSeqNum`: stamped into each sent element's `seqNum`.
     pub tx_seq: u32,
     /// `rxSeqNum`: the `seqNum` the next received element must carry.
@@ -568,16 +650,36 @@ impl GspMsgQueue {
         mem: &mut impl QueueMemory,
         page_pa: impl FnMut(usize) -> u64,
     ) -> Result<Self, NvStatus> {
-        let zero = [0u8; 64];
-        let mut off = 0;
-        while off < layout.total_bytes {
-            let n = (layout.total_bytes - off).min(zero.len());
-            mem.write(off, &zero[..n])?;
-            off += n;
-        }
+        let mut q = Self {
+            endpoint: MsgqEndpoint::new(0, 0, 0, 0),
+            rx_seq_before_release: false,
+            tx_seq: 0,
+            rx_seq: 0,
+        };
+        q.init_in_place(layout, mem, page_pa)?;
+        Ok(q)
+    }
+
+    /// [`Self::init`] on an existing value, assigning every field in place, so a queue that
+    /// lives in kernel heap memory is set up without a whole-struct copy.
+    pub fn init_in_place(
+        &mut self,
+        layout: &GspQueueLayout,
+        mem: &mut impl QueueMemory,
+        page_pa: impl FnMut(usize) -> u64,
+    ) -> Result<(), NvStatus> {
+        zero_fill(mem, 0, layout.total_bytes)?;
         layout.write_page_table(mem, page_pa)?;
-        let mut endpoint = MsgqEndpoint::cpu(layout);
-        endpoint
+        self.endpoint.reset(
+            layout.cmdq_offset,
+            layout.cmdq_bytes,
+            layout.statq_offset,
+            layout.statq_bytes,
+        );
+        self.tx_seq = 0;
+        self.rx_seq = 0;
+        self.rx_seq_before_release = false;
+        self.endpoint
             .tx_create(
                 mem,
                 GSP_QUEUE_ELEMENT_SIZE_MIN as u32,
@@ -586,11 +688,7 @@ impl GspMsgQueue {
                 MSGQ_FLAGS_SWAP_RX,
             )
             .map_err(|_| NV_ERR_GENERIC)?;
-        Ok(Self {
-            endpoint,
-            tx_seq: 0,
-            rx_seq: 0,
-        })
+        Ok(())
     }
 
     /// One `msgqRxLink` attempt on the status queue (`GspStatusQueueInit` retries this until it
@@ -689,9 +787,12 @@ impl GspMsgQueue {
                 retries += 1;
                 continue;
             }
+            // `_checkSum32` folds whole qwords up to the 8-byte-aligned end of the message. A
+            // message claiming more bytes than its elements hold cannot pass (NVIDIA would
+            // read past what it copied); treat it like a checksum failure.
             let rpc_len = rd32(scratch, MSG_ELEM_HEADER_BYTES + 8) as usize;
-            let sum_len = (MSG_ELEM_HEADER_BYTES + rpc_len).min(n_elements as usize * elem);
-            if message_checksum(&scratch[..sum_len]) != 0 {
+            let sum_len = (MSG_ELEM_HEADER_BYTES + rpc_len + 7) & !7;
+            if sum_len > n_elements as usize * elem || message_checksum(&scratch[..sum_len]) != 0 {
                 status = NV_ERR_INVALID_DATA;
                 retries += 1;
                 continue;
@@ -716,20 +817,28 @@ impl GspMsgQueue {
             if !(GSP_MSG_QUEUE_ELEMENT_BYTES..=GSP_QUEUE_ELEMENT_SIZE_MAX).contains(&msg_len) {
                 status = NV_ERR_INVALID_PARAM_STRUCT;
             } else {
-                let rpc = RpcHeader::decode(&scratch[MSG_ELEM_HEADER_BYTES..])
-                    .map_err(|_| NV_ERR_INVALID_PARAM_STRUCT)?;
-                result = Some(ReceivedMessage {
-                    seq_num: rd32(scratch, 0x24),
-                    rpc,
-                    payload_len: msg_len - MSG_ELEM_HEADER_BYTES - RPC_HEADER_BYTES,
-                    elements: n_elements,
-                });
+                match RpcHeader::decode(&scratch[MSG_ELEM_HEADER_BYTES..]) {
+                    Ok(rpc) => {
+                        result = Some(ReceivedMessage {
+                            seq_num: rd32(scratch, 0x24),
+                            rpc,
+                            payload_len: msg_len - MSG_ELEM_HEADER_BYTES - RPC_HEADER_BYTES,
+                            elements: n_elements,
+                        })
+                    }
+                    // Still released below, so a bad record cannot wedge the queue.
+                    Err(_) => status = NV_ERR_INVALID_PARAM_STRUCT,
+                }
             }
         }
-        // exit: rxSeqNum advances and the elements are released on every path.
-        self.rx_seq = self.rx_seq.wrapping_add(1);
+        // exit: the elements are released on every path; rxSeqNum advances per release.
+        if self.rx_seq_before_release {
+            self.rx_seq = self.rx_seq.wrapping_add(1);
+        }
         if self.endpoint.rx_mark_consumed(mem, n_elements).is_err() {
             status = NV_ERR_GENERIC;
+        } else if !self.rx_seq_before_release {
+            self.rx_seq = self.rx_seq.wrapping_add(1);
         }
         if status != NvStatus::OK {
             return Err(status);
@@ -774,6 +883,7 @@ mod tests {
                 layout.cmdq_offset,
                 layout.cmdq_bytes,
             ),
+            rx_seq_before_release: false,
             tx_seq: 0,
             rx_seq: 0,
         };

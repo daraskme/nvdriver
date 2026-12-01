@@ -34,27 +34,26 @@ use nv_rs_core::{
         },
         gsp_image,
         gsp_rpc::{
-            event, func, ContinuationAssembler, DupObjectPayload, FreePayload, GspAbiVersion,
-            GspPostNocatRecord, MapMemoryDmaPayload, Nvos46Params, RmAllocHeader, RmControlHeader,
+            func, DupObjectPayload, FreePayload, GspAbiVersion, GspArgumentsCached,
+            GspSetSystemInfo, MapMemoryDmaPayload, Nvos46Params, RmAllocHeader, RmControlHeader,
             UnloadingGuestDriverPayload, ALLOC_ROOT_PAYLOAD_BYTES, DEFAULT_GSP_ABI,
             DUP_OBJECT_PAYLOAD_BYTES, FREE_PAYLOAD_BYTES, MAP_MEMORY_DMA_PAYLOAD_BYTES, NVOS46_BYTES,
-            MSG_ELEM_HEADER_BYTES, MSG_ELEM_HDR_620_NO_ENC, MSG_PAGE_BYTES, RM_ALLOC_HEADER_BYTES,
-            RM_CONTROL_HEADER_BYTES, RPC_HEADER_BYTES, UNLOADING_GUEST_DRIVER_V1_BYTES,
+            MSG_PAGE_BYTES, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
+            UNLOADING_GUEST_DRIVER_V1_BYTES,
         },
         gsp_sequencer::SequencerHost,
-        gsp_transport::{self, GspBootConfig, RingIndices, PRIMARY_QUEUE_ID},
+        gsp_libos::{GspBootArgsLayout, LibosVersion},
+        gsp_msgq::{GspQueueLayout, QueueMemory},
+        gsp_msgq_rpc::{execute_gsp_boot_msgq, GspRpcChannel, MsgqHost, GSP_MSGQ_SCRATCH_BYTES},
+        gsp_transport::{self, GspBootConfig},
         registers::RegisterIo,
     },
 };
 
-const GSP_RING_PAGES: u32 = 4;
-const GSP_RING_BYTES: usize = (GSP_RING_PAGES as usize) * MSG_PAGE_BYTES;
-const GSP_SCRATCH_BYTES: usize = 2 * MSG_PAGE_BYTES;
+/// Scratch for one queue message (up to `queueElementSizeMax`, 64 KiB).
+const GSP_SCRATCH_BYTES: usize = GSP_MSGQ_SCRATCH_BYTES;
 /// Maximum payload bytes buffered in the heap-allocated `GspWorkspace` per RPC call.
 pub const GSP_MAX_RPC_PAYLOAD: usize = 4 * MSG_PAGE_BYTES;
-/// Per-packet RPC chunk cap (`MSG_PAGE_BYTES - MSG_ELEM_HEADER_BYTES = 0xfd0`) so
-/// every packet fits in one 4 KiB ring slot and larger payloads exercise `CONTINUATION_RECORD`.
-pub const GSP_PACKET_MAX_RPC_BYTES: usize = MSG_PAGE_BYTES - MSG_ELEM_HEADER_BYTES;
 const GSP_WPR_META_DMA_BYTES: u64 = 0x1000;
 /// Size of one radix3 firmware-data run. 580.178.04 asks `memdescCreate` for
 /// `NV_MEMORY_NONCONTIGUOUS` and fills the level-2 entries from `memdescGetPhysAddrs`, so the
@@ -68,8 +67,9 @@ const GSP_RADIX3_MAX_CHUNKS: usize =
     GSP_RADIX3_DATA_MAX_BYTES.div_ceil(GSP_RADIX3_CHUNK_BYTES) as usize;
 /// `NV_RS_DMA_SLOTS` in `kernel-open/nvidia/dma_adapter.c`: buffers one DMA context can hold.
 const NV_RS_DMA_SLOTS: usize = 64;
-/// Boot buffers allocated in the same context as the radix3 data runs: WPR meta, cmdq, msgq,
-/// radix3 page tables, signature, crash report and bootloader.
+/// Boot buffers allocated in the same context as the radix3 data runs: WPR meta, the shared
+/// message-queue buffer, the packed libos boot arguments, radix3 page tables, signature, crash
+/// report and bootloader.
 const GSP_BOOT_FIXED_DMA_BUFFERS: usize = 7;
 const _: () = assert!(GSP_RADIX3_MAX_CHUNKS + GSP_BOOT_FIXED_DMA_BUFFERS <= NV_RS_DMA_SLOTS);
 const GSP_DEFAULT_FB_SIZE: u64 = 16u64 << 30;
@@ -146,36 +146,12 @@ fn rd_u32_le(buf: &[u8], off: usize) -> u32 {
 }
 
 #[inline]
-fn rd_u64_le(buf: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        buf[off],
-        buf[off + 1],
-        buf[off + 2],
-        buf[off + 3],
-        buf[off + 4],
-        buf[off + 5],
-        buf[off + 6],
-        buf[off + 7],
-    ])
-}
-
-#[inline]
 fn wr_u32_le(buf: &mut [u8], off: usize, val: u32) {
     let b = val.to_le_bytes();
     buf[off] = b[0];
     buf[off + 1] = b[1];
     buf[off + 2] = b[2];
     buf[off + 3] = b[3];
-}
-
-#[inline]
-fn wr_u64_le(buf: &mut [u8], off: usize, val: u64) {
-    let b = val.to_le_bytes();
-    let mut i = 0usize;
-    while i < 8 {
-        buf[off + i] = b[i];
-        i += 1;
-    }
 }
 
 struct LoadedGspFirmware {
@@ -230,8 +206,6 @@ impl Drop for LoadedGspFirmware {
 pub(crate) struct GspWorkspace {
     wpr_meta: GspFwWprMeta,
     wpr_bytes: [u8; 256],
-    cmdq: [u8; GSP_RING_BYTES],
-    msgq: [u8; GSP_RING_BYTES],
     scratch: [u8; GSP_SCRATCH_BYTES],
     payload_page: [u8; 0x1000],
     // Boot payload buffers live on the heap so `boot_gsp_rm`'s frame stays under 1 KiB.
@@ -248,6 +222,14 @@ pub(crate) struct GspWorkspace {
     bootloader_bytes: u64,
     tx_payload: [u8; GSP_MAX_RPC_PAYLOAD],
     rx_payload: [u8; GSP_MAX_RPC_PAYLOAD],
+    /// The RPC engine lives here, initialised in place, so neither boot nor session install
+    /// copies it (the module gate rejects the `memcpy` a whole-struct move would emit).
+    engine: GspRpcEngine,
+    /// `GSP_ARGUMENTS_CACHED` staging before it is written into the boot-argument buffer.
+    gsp_args: GspArgumentsCached,
+    /// `GSP_SET_SYSTEM_INFO` contents. The workspace comes from `kvzalloc`, so this starts as
+    /// all-zero, the same as `GspSetSystemInfo::default()`, without a stack copy.
+    sysinfo: GspSetSystemInfo,
 }
 
 struct HeapWorkspace(NonNull<GspWorkspace>);
@@ -577,12 +559,69 @@ impl KernelPayloadSink<'_> {
     }
 }
 
+/// A DMA buffer seen as a [`QueueMemory`]: the shared message-queue buffer, or the libos
+/// boot arguments while they are written. Coherent memory: each write is followed by a CPU
+/// publication fence.
+struct DmaMem<'a> {
+    dma: &'a mut LinuxDma,
+    buf: &'a DmaBuffer,
+}
+
+impl QueueMemory for DmaMem<'_> {
+    fn read(&mut self, offset: usize, out: &mut [u8]) -> Result<(), NvStatus> {
+        unsafe {
+            self.dma
+                .read_backing(&self.buf.backing, offset as u64, out)
+                .map_err(|_| NvStatus(0x40))
+        }
+    }
+
+    fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), NvStatus> {
+        unsafe {
+            self.dma
+                .write_backing(&self.buf.backing, offset as u64, data)
+                .map_err(|_| NvStatus(0x40))?;
+        }
+        self.dma
+            .flush_backing(&self.buf.backing)
+            .map_err(|_| NvStatus(0x40))
+    }
+
+    /// The msgq `writePtr` / `readPtr` words: single aligned 32-bit accesses on the coherent
+    /// mapping, fenced so payload writes are visible before a pointer is published and a
+    /// pointer read happens before the payload it covers is read.
+    fn read_u32(&mut self, offset: usize) -> Result<u32, NvStatus> {
+        let v = unsafe {
+            self.dma
+                .read_shared_word(&self.buf.backing, &self.buf.mapping, offset as u64)
+                .map_err(|_| NvStatus(0x40))?
+        };
+        self.dma
+            .flush_backing(&self.buf.backing)
+            .map_err(|_| NvStatus(0x40))?;
+        Ok(v)
+    }
+
+    fn write_u32(&mut self, offset: usize, value: u32) -> Result<(), NvStatus> {
+        self.dma
+            .flush_backing(&self.buf.backing)
+            .map_err(|_| NvStatus(0x40))?;
+        unsafe {
+            self.dma
+                .write_shared_word(&self.buf.backing, &self.buf.mapping, offset as u64, value)
+                .map_err(|_| NvStatus(0x40))?;
+        }
+        self.dma
+            .flush_backing(&self.buf.backing)
+            .map_err(|_| NvStatus(0x40))
+    }
+}
+
+/// Boot host: locked BAR0 plus the shared queue buffer.
 struct KernelSequencerHost<'a> {
     regs: &'a mut LockedGpuRegisters,
     reg_save_area: [u32; 8],
-    dma: &'a mut LinuxDma,
-    cmdq_dma: &'a DmaBuffer,
-    msgq_dma: &'a DmaBuffer,
+    queue: DmaMem<'a>,
 }
 
 impl RegisterIo for KernelSequencerHost<'_> {
@@ -592,24 +631,20 @@ impl RegisterIo for KernelSequencerHost<'_> {
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.regs.write32(offset, value)
     }
-    fn publish_cmdq(&mut self, ring: &[u8]) -> Result<(), NvStatus> {
-        // Publish the payload before the caller rings the producer index.
-        unsafe {
-            self.dma
-                .write_backing(&self.cmdq_dma.backing, 0, ring)
-                .map_err(|_| NvStatus(0x40))?;
-        }
-        self.dma
-            .flush_backing(&self.cmdq_dma.backing)
-            .map_err(|_| NvStatus(0x40))
+}
+
+impl QueueMemory for KernelSequencerHost<'_> {
+    fn read(&mut self, offset: usize, out: &mut [u8]) -> Result<(), NvStatus> {
+        self.queue.read(offset, out)
     }
-    fn refresh_msgq(&mut self, ring: &mut [u8]) -> Result<(), NvStatus> {
-        // Copy device-written messages into the CPU ring before decoding.
-        unsafe {
-            self.dma
-                .read_backing(&self.msgq_dma.backing, 0, ring)
-                .map_err(|_| NvStatus(0x40))
-        }
+    fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), NvStatus> {
+        self.queue.write(offset, data)
+    }
+    fn read_u32(&mut self, offset: usize) -> Result<u32, NvStatus> {
+        self.queue.read_u32(offset)
+    }
+    fn write_u32(&mut self, offset: usize, value: u32) -> Result<(), NvStatus> {
+        self.queue.write_u32(offset, value)
     }
 }
 
@@ -630,39 +665,12 @@ impl SequencerHost for KernelSequencerHost<'_> {
     }
 }
 
-/// DMA-backed queue sync shared by the live and boot hosts.
-struct GspQueueDma<'a> {
-    dma: &'a mut LinuxDma,
-    cmdq: &'a DmaBuffer,
-    msgq: &'a DmaBuffer,
-}
-
-impl GspQueueDma<'_> {
-    fn publish_cmdq(&mut self, ring: &[u8]) -> Result<(), NvStatus> {
-        unsafe {
-            self.dma
-                .write_backing(&self.cmdq.backing, 0, ring)
-                .map_err(|_| NvStatus(0x40))?;
-        }
-        self.dma
-            .flush_backing(&self.cmdq.backing)
-            .map_err(|_| NvStatus(0x40))
-    }
-
-    fn refresh_msgq(&mut self, ring: &mut [u8]) -> Result<(), NvStatus> {
-        unsafe {
-            self.dma
-                .read_backing(&self.msgq.backing, 0, ring)
-                .map_err(|_| NvStatus(0x40))
-        }
-    }
-}
-
-/// Live PCI BAR0 + sequencer host used by `GspRpcSession` under `nv_rs_rmapi_lock`.
+/// Live PCI BAR0 host used by the RPC engine under `nv_rs_rmapi_lock`. `queue` is the shared
+/// message-queue buffer; a host without one (e.g. for a reset) refuses queue access.
 struct GspPciHost<'a> {
     pci: *mut c_void,
     reg_save_area: [u32; 8],
-    queue: Option<GspQueueDma<'a>>,
+    queue: Option<DmaMem<'a>>,
 }
 
 impl RegisterIo for GspPciHost<'_> {
@@ -690,15 +698,29 @@ impl RegisterIo for GspPciHost<'_> {
             Err(NvStatus(0x40))
         }
     }
-    fn publish_cmdq(&mut self, ring: &[u8]) -> Result<(), NvStatus> {
+}
+
+impl QueueMemory for GspPciHost<'_> {
+    fn read(&mut self, offset: usize, out: &mut [u8]) -> Result<(), NvStatus> {
         self.queue
             .as_mut()
-            .map_or(Ok(()), |queue| queue.publish_cmdq(ring))
+            .ok_or(NvStatus(0x40))?
+            .read(offset, out)
     }
-    fn refresh_msgq(&mut self, ring: &mut [u8]) -> Result<(), NvStatus> {
+    fn write(&mut self, offset: usize, data: &[u8]) -> Result<(), NvStatus> {
         self.queue
             .as_mut()
-            .map_or(Ok(()), |queue| queue.refresh_msgq(ring))
+            .ok_or(NvStatus(0x40))?
+            .write(offset, data)
+    }
+    fn read_u32(&mut self, offset: usize) -> Result<u32, NvStatus> {
+        self.queue.as_mut().ok_or(NvStatus(0x40))?.read_u32(offset)
+    }
+    fn write_u32(&mut self, offset: usize, value: u32) -> Result<(), NvStatus> {
+        self.queue
+            .as_mut()
+            .ok_or(NvStatus(0x40))?
+            .write_u32(offset, value)
     }
 }
 
@@ -729,203 +751,34 @@ impl SequencerHost for GspPciHost<'_> {
 /// `GSP_RUN_CPU_SEQUENCER` (`0x1002`) and `GSP_POST_NOCAT_RECORD` (`0x1020`) events
 /// arriving on the status queue while waiting for a synchronous RPC reply.
 pub struct GspRpcEngine {
-    pub indices: RingIndices,
-    pub max_poll_iters: u32,
-    pub sequencer_cmds_executed: u32,
-    pub nocat_records_seen: u32,
-    pub last_nocat: Option<GspPostNocatRecord>,
-    /// Set by a fatal GSP event (`classify_gsp_event`); every later RPC then fails with
-    /// `NV_ERR_RESET_REQUIRED`, like 595's `bFatalError`.
-    pub fatal: bool,
+    /// The msgq RPC channel (`OBJRPC` + `MESSAGE_QUEUE_INFO`); see `gsp_msgq_rpc`.
+    pub channel: GspRpcChannel,
 }
 
 impl GspRpcEngine {
-    pub const fn new(indices: RingIndices, max_poll_iters: u32) -> Self {
-        Self {
-            indices,
-            max_poll_iters,
-            sequencer_cmds_executed: 0,
-            nocat_records_seen: 0,
-            last_nocat: None,
-            fatal: false,
-        }
-    }
-
-    /// Sends `(function, tx_payload)` with automatic `CONTINUATION_RECORD` (`0x47`)
-    /// fragmentation and waits for the matching response (reassembling any response
-    /// `CONTINUATION_RECORD`s into `rx_out`), while servicing intervening async events
-    /// (`GSP_RUN_CPU_SEQUENCER`, `GSP_POST_NOCAT_RECORD`).
+    /// Sends `(function, tx_payload)` (split into `CONTINUATION_RECORD`s when large) and waits
+    /// for the matching reply, handling events meanwhile (`GspRpcChannel::call`).
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub fn rpc_call<H: SequencerHost>(
+    pub fn rpc_call<H: MsgqHost>(
         &mut self,
         host: &mut H,
-        cmdq: &mut [u8],
-        msgq: &mut [u8],
         scratch: &mut [u8],
         function: u32,
         tx_payload: &[u8],
         rx_out: &mut [u8],
         expected_rx_len: usize,
     ) -> Result<(NvStatus, usize), NvStatus> {
-        self.rpc_call_with_abi(
-            host,
-            cmdq,
-            msgq,
-            scratch,
-            function,
-            tx_payload,
-            rx_out,
-            expected_rx_len,
-            gsp_abi(),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn rpc_call_with_abi<H: SequencerHost>(
-        &mut self,
-        host: &mut H,
-        cmdq: &mut [u8],
-        msgq: &mut [u8],
-        scratch: &mut [u8],
-        function: u32,
-        tx_payload: &[u8],
-        rx_out: &mut [u8],
-        expected_rx_len: usize,
-        abi: GspAbiVersion,
-    ) -> Result<(NvStatus, usize), NvStatus> {
-        if self.fatal {
-            return Err(gsp_transport::NV_ERR_RESET_REQUIRED);
-        }
-        // Handle events that arrived while idle first, so a fatal one stops this RPC before
-        // it is sent (595 processes events in its interrupt bottom half, serialised with sends).
-        let mut stats = gsp_transport::GspEventStats::default();
-        let pending = gsp_transport::drain_pending_gsp_events(
-            host,
-            &mut self.indices,
-            PRIMARY_QUEUE_ID,
-            msgq,
-            scratch,
-            abi,
-            GSP_RING_PAGES,
-            &mut stats,
-        )?;
-        self.sequencer_cmds_executed = self
-            .sequencer_cmds_executed
-            .saturating_add(stats.sequencer_cmds_executed);
-        self.nocat_records_seen = self
-            .nocat_records_seen
-            .saturating_add(stats.nocat_records_seen);
-        if stats.last_nocat.is_some() {
-            self.last_nocat = stats.last_nocat;
-        }
-        if let Some(status) = pending {
-            self.fatal = true;
-            return Err(status);
-        }
-        let (start_seq, _packets) = match abi {
-            GspAbiVersion::R620 => gsp_transport::send_rpc_fragmented_620(
-                host,
-                &mut self.indices,
-                PRIMARY_QUEUE_ID,
-                cmdq,
-                scratch,
-                function,
-                tx_payload,
-                0,
-                MSG_PAGE_BYTES - MSG_ELEM_HDR_620_NO_ENC,
-            )?,
-            GspAbiVersion::R580 | GspAbiVersion::R595 => gsp_transport::send_rpc_fragmented(
-                host,
-                &mut self.indices,
-                PRIMARY_QUEUE_ID,
-                cmdq,
-                scratch,
-                function,
-                tx_payload,
-                0,
-                GSP_PACKET_MAX_RPC_BYTES,
-            )?,
-        };
-        let cap = expected_rx_len.min(rx_out.len());
-        let mut asm = ContinuationAssembler::new(function, start_seq, cap);
-        let polls = self.max_poll_iters.max(1);
-        let pstart = match abi {
-            GspAbiVersion::R620 => MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES,
-            GspAbiVersion::R580 | GspAbiVersion::R595 => MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES,
-        };
-        for _ in 0..polls {
-            let received = match abi {
-                GspAbiVersion::R620 => gsp_transport::recv_rpc_620(
-                    host,
-                    &mut self.indices,
-                    PRIMARY_QUEUE_ID,
-                    msgq,
-                    scratch,
-                )?
-                .map(|(_, rpc, plen)| (rpc, plen)),
-                GspAbiVersion::R580 | GspAbiVersion::R595 => gsp_transport::recv_rpc(
-                    host,
-                    &mut self.indices,
-                    PRIMARY_QUEUE_ID,
-                    msgq,
-                    scratch,
-                )?
-                .map(|(_, rpc, plen)| (rpc, plen)),
-            };
-            match received {
-                Some((rpc, plen)) => {
-                    if rpc.function >= event::FIRST_EVENT {
-                        match gsp_transport::classify_gsp_event(abi, rpc.function) {
-                            gsp_transport::GspEventAction::RunSequencer => {
-                                let ran = gsp_transport::dispatch_sequencer_event(
-                                    host,
-                                    &rpc,
-                                    &scratch[pstart..pstart + plen],
-                                )?;
-                                self.sequencer_cmds_executed =
-                                    self.sequencer_cmds_executed.saturating_add(ran);
-                            }
-                            gsp_transport::GspEventAction::NocatRecord => {
-                                if let Ok(rec) =
-                                    GspPostNocatRecord::decode(&scratch[pstart..pstart + plen])
-                                {
-                                    self.last_nocat = Some(rec);
-                                }
-                                self.nocat_records_seen =
-                                    self.nocat_records_seen.saturating_add(1);
-                            }
-                            gsp_transport::GspEventAction::Fatal(status) => {
-                                self.fatal = true;
-                                return Err(status);
-                            }
-                            gsp_transport::GspEventAction::InitDone
-                            | gsp_transport::GspEventAction::Ignore => {}
-                        }
-                        // Other async GSP notification events (e.g. POST_EVENT, UCODE_LIBOS_PRINT)
-                        continue;
-                    }
-                    let done = asm
-                        .push(&rpc, &scratch[pstart..pstart + plen], &mut rx_out[..cap])
-                        .map_err(|_| NvStatus(0x25))?;
-                    if done {
-                        return Ok((asm.primary_status(), asm.received_bytes()));
-                    }
-                }
-                None => host.delay_us(10),
-            }
-        }
-        Err(NvStatus(0x65)) // NV_ERR_TIMEOUT
+        self.channel
+            .call(host, scratch, function, tx_payload, rx_out, expected_rx_len)
     }
 
     /// `_nv054434rm`: `ALLOC_ROOT` (`0x02`, 108-byte payload).
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub fn alloc_root<H: SequencerHost>(
+    pub fn alloc_root<H: MsgqHost>(
         &mut self,
         host: &mut H,
-        cmdq: &mut [u8],
-        msgq: &mut [u8],
         scratch: &mut [u8],
         tx_buf: &mut [u8],
         rx_buf: &mut [u8],
@@ -943,8 +796,6 @@ impl GspRpcEngine {
         copy_bytes_novec(&mut tx_buf[0x08..0x08 + copy_len], &name[..copy_len]);
         let (st, _) = self.rpc_call(
             host,
-            cmdq,
-            msgq,
             scratch,
             func::ALLOC_ROOT,
             &tx_buf[..ALLOC_ROOT_PAYLOAD_BYTES],
@@ -957,11 +808,9 @@ impl GspRpcEngine {
     /// `_nv054869rm`: `rpcRmApiControl` (`GSP_RM_CONTROL` `0x4c`).
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub fn rm_control<H: SequencerHost>(
+    pub fn rm_control<H: MsgqHost>(
         &mut self,
         host: &mut H,
-        cmdq: &mut [u8],
-        msgq: &mut [u8],
         scratch: &mut [u8],
         tx_buf: &mut [u8],
         rx_buf: &mut [u8],
@@ -985,8 +834,6 @@ impl GspRpcEngine {
         copy_bytes_novec(&mut tx_buf[RM_CONTROL_HEADER_BYTES..total], params);
         let (st, rx_len) = self.rpc_call(
             host,
-            cmdq,
-            msgq,
             scratch,
             func::GSP_RM_CONTROL,
             &tx_buf[..total],
@@ -1004,11 +851,9 @@ impl GspRpcEngine {
     /// `_nv054866rm`: `rpcRmApiAlloc` (`GSP_RM_ALLOC` `0x67`).
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub fn rm_alloc<H: SequencerHost>(
+    pub fn rm_alloc<H: MsgqHost>(
         &mut self,
         host: &mut H,
-        cmdq: &mut [u8],
-        msgq: &mut [u8],
         scratch: &mut [u8],
         tx_buf: &mut [u8],
         rx_buf: &mut [u8],
@@ -1034,8 +879,6 @@ impl GspRpcEngine {
         copy_bytes_novec(&mut tx_buf[RM_ALLOC_HEADER_BYTES..total], params);
         let (st, rx_len) = self.rpc_call(
             host,
-            cmdq,
-            msgq,
             scratch,
             func::GSP_RM_ALLOC,
             &tx_buf[..total],
@@ -1053,11 +896,9 @@ impl GspRpcEngine {
     /// `_nv054889rm`: `rpcRmApiFree` (`FREE` `0x0a`).
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub fn rm_free<H: SequencerHost>(
+    pub fn rm_free<H: MsgqHost>(
         &mut self,
         host: &mut H,
-        cmdq: &mut [u8],
-        msgq: &mut [u8],
         scratch: &mut [u8],
         tx_buf: &mut [u8],
         rx_buf: &mut [u8],
@@ -1075,8 +916,6 @@ impl GspRpcEngine {
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         let (st, _) = self.rpc_call(
             host,
-            cmdq,
-            msgq,
             scratch,
             func::FREE,
             &tx_buf[..n],
@@ -1089,11 +928,9 @@ impl GspRpcEngine {
     /// `_nv054887rm`: `rpcRmApiDupObject` (`DUP_OBJECT` `0x15`).
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub fn rm_dup_object<H: SequencerHost>(
+    pub fn rm_dup_object<H: MsgqHost>(
         &mut self,
         host: &mut H,
-        cmdq: &mut [u8],
-        msgq: &mut [u8],
         scratch: &mut [u8],
         tx_buf: &mut [u8],
         rx_buf: &mut [u8],
@@ -1104,8 +941,6 @@ impl GspRpcEngine {
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         let (st, _) = self.rpc_call(
             host,
-            cmdq,
-            msgq,
             scratch,
             func::DUP_OBJECT,
             &tx_buf[..n],
@@ -1118,11 +953,9 @@ impl GspRpcEngine {
     /// `_nv054844rm`: `rpcMapMemoryDma` (`MAP_MEMORY_DMA` `0x0e`).
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub fn map_memory_dma<H: SequencerHost>(
+    pub fn map_memory_dma<H: MsgqHost>(
         &mut self,
         host: &mut H,
-        cmdq: &mut [u8],
-        msgq: &mut [u8],
         scratch: &mut [u8],
         tx_buf: &mut [u8],
         rx_buf: &mut [u8],
@@ -1134,8 +967,6 @@ impl GspRpcEngine {
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         let (st, rx_len) = self.rpc_call(
             host,
-            cmdq,
-            msgq,
             scratch,
             func::MAP_MEMORY_DMA,
             &tx_buf[..n],
@@ -1153,11 +984,9 @@ impl GspRpcEngine {
     /// `_nv054924rm`: `UNLOADING_GUEST_DRIVER` v1 (`0x2f`, 8-byte payload).
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub fn unloading_guest_driver<H: SequencerHost>(
+    pub fn unloading_guest_driver<H: MsgqHost>(
         &mut self,
         host: &mut H,
-        cmdq: &mut [u8],
-        msgq: &mut [u8],
         scratch: &mut [u8],
         tx_buf: &mut [u8],
         rx_buf: &mut [u8],
@@ -1175,8 +1004,6 @@ impl GspRpcEngine {
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         let (st, _) = self.rpc_call(
             host,
-            cmdq,
-            msgq,
             scratch,
             func::UNLOADING_GUEST_DRIVER,
             &tx_buf[..n],
@@ -1193,12 +1020,12 @@ struct LiveGspSession {
     gpu_id: u32,
     pci: *mut c_void,
     family: ArchFamily,
-    engine: GspRpcEngine,
+    /// Owns the RPC engine (`GspWorkspace::engine`) and the boot buffers' bookkeeping.
     workspace: *mut GspWorkspace,
     dma: Option<LinuxDma>,
     wpr_dma: Option<DmaBuffer>,
-    cmdq_dma: Option<DmaBuffer>,
-    msgq_dma: Option<DmaBuffer>,
+    queue_dma: Option<DmaBuffer>,
+    args_dma: Option<DmaBuffer>,
     /// `kgspCreateRadix3` page tables; the `.fwimage` data pages are the chunks below.
     radix3_dma: Option<DmaBuffer>,
     /// `.fwimage` data pages, allocated as [`GSP_RADIX3_CHUNK_BYTES`] runs.
@@ -1217,12 +1044,11 @@ impl LiveGspSession {
             gpu_id: 0,
             pci: ptr::null_mut(),
             family: ArchFamily::Turing,
-            engine: GspRpcEngine::new(RingIndices::new(GSP_RING_PAGES), GSP_RPC_POLL_ITERS),
             workspace: ptr::null_mut(),
             dma: None,
             wpr_dma: None,
-            cmdq_dma: None,
-            msgq_dma: None,
+            queue_dma: None,
+            args_dma: None,
             radix3_dma: None,
             radix3_data: [const { None }; GSP_RADIX3_MAX_CHUNKS],
             signature_dma: None,
@@ -1234,16 +1060,8 @@ impl LiveGspSession {
     #[inline(never)]
     fn teardown(&mut self) {
         if self.active && !self.pci.is_null() && !self.workspace.is_null() {
-            let queue = match (
-                self.dma.as_mut(),
-                self.cmdq_dma.as_ref(),
-                self.msgq_dma.as_ref(),
-            ) {
-                (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma {
-                    dma,
-                    cmdq,
-                    msgq,
-                }),
+            let queue = match (self.dma.as_mut(), self.queue_dma.as_ref()) {
+                (Some(dma), Some(buf)) => Some(DmaMem { dma, buf }),
                 _ => None,
             };
             let mut host = GspPciHost {
@@ -1252,10 +1070,8 @@ impl LiveGspSession {
                 queue,
             };
             let ws = unsafe { &mut *self.workspace };
-            let st = self.engine.unloading_guest_driver(
+            let st = ws.engine.unloading_guest_driver(
                 &mut host,
-                &mut ws.cmdq,
-                &mut ws.msgq,
                 &mut ws.scratch,
                 &mut ws.tx_payload,
                 &mut ws.rx_payload,
@@ -1298,10 +1114,10 @@ impl LiveGspSession {
                     b.release(&mut dma);
                 }
                 release_radix3_data(&mut self.radix3_data, &mut dma);
-                if let Some(b) = self.msgq_dma.take() {
+                if let Some(b) = self.args_dma.take() {
                     b.release(&mut dma);
                 }
-                if let Some(b) = self.cmdq_dma.take() {
+                if let Some(b) = self.queue_dma.take() {
                     b.release(&mut dma);
                 }
                 if let Some(b) = self.wpr_dma.take() {
@@ -1366,11 +1182,10 @@ impl GspSessionPool {
         gpu_id: u32,
         pci: *mut c_void,
         family: ArchFamily,
-        indices: RingIndices,
         mut dma: LinuxDma,
         wpr_dma: DmaBuffer,
-        cmdq_dma: DmaBuffer,
-        msgq_dma: DmaBuffer,
+        queue_dma: DmaBuffer,
+        args_dma: DmaBuffer,
         mut workspace: HeapWorkspace,
     ) -> Result<(), i32> {
         if let Some(existing) = self
@@ -1410,8 +1225,8 @@ impl GspSessionPool {
                     b.release(&mut dma);
                 }
                 release_radix3_data(&mut state.radix3_data, &mut dma);
-                msgq_dma.release(&mut dma);
-                cmdq_dma.release(&mut dma);
+                args_dma.release(&mut dma);
+                queue_dma.release(&mut dma);
                 wpr_dma.release(&mut dma);
                 let _ = dma.close_in_place();
             }
@@ -1421,7 +1236,6 @@ impl GspSessionPool {
         slot.gpu_id = gpu_id;
         slot.pci = pci;
         slot.family = family;
-        slot.engine = GspRpcEngine::new(indices, GSP_RPC_POLL_ITERS);
         {
             let state = workspace.as_mut();
             slot.radix3_dma = state.radix3_dma.take();
@@ -1435,8 +1249,8 @@ impl GspSessionPool {
         slot.workspace = workspace.into_raw();
         slot.dma = Some(dma);
         slot.wpr_dma = Some(wpr_dma);
-        slot.cmdq_dma = Some(cmdq_dma);
-        slot.msgq_dma = Some(msgq_dma);
+        slot.queue_dma = Some(queue_dma);
+        slot.args_dma = Some(args_dma);
         Ok(())
     }
 }
@@ -1462,7 +1276,12 @@ pub fn session_is_fatal(gpu_id: u32) -> bool {
         (*ptr::addr_of!(GSP_SESSIONS))
             .sessions
             .iter()
-            .any(|s| s.active && s.gpu_id == gpu_id && s.engine.fatal)
+            .any(|s| {
+                s.active
+                    && s.gpu_id == gpu_id
+                    && !s.workspace.is_null()
+                    && (*s.workspace).engine.channel.fatal
+            })
     }
 }
 
@@ -1510,16 +1329,8 @@ pub fn forward_escape(
     if !session.active || session.pci.is_null() || session.workspace.is_null() {
         return None;
     }
-    let queue = match (
-        session.dma.as_mut(),
-        session.cmdq_dma.as_ref(),
-        session.msgq_dma.as_ref(),
-    ) {
-        (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma {
-            dma,
-            cmdq,
-            msgq,
-        }),
+    let queue = match (session.dma.as_mut(), session.queue_dma.as_ref()) {
+        (Some(dma), Some(buf)) => Some(DmaMem { dma, buf }),
         _ => None,
     };
     let mut host = GspPciHost {
@@ -1533,12 +1344,10 @@ pub fn forward_escape(
         0x29 if top.len() >= 0x10 => {
             let client = rd_u32_le(top, 0);
             let object = rd_u32_le(top, 8);
-            let st = session
+            let st = ws
                 .engine
                 .rm_free(
                     &mut host,
-                    &mut ws.cmdq,
-                    &mut ws.msgq,
                     &mut ws.scratch,
                     &mut ws.tx_payload,
                     &mut ws.rx_payload,
@@ -1554,12 +1363,10 @@ pub fn forward_escape(
             let client = rd_u32_le(top, 0);
             let object = rd_u32_le(top, 4);
             let cmd = rd_u32_le(top, 8);
-            let st = session
+            let st = ws
                 .engine
                 .rm_control(
                     &mut host,
-                    &mut ws.cmdq,
-                    &mut ws.msgq,
                     &mut ws.scratch,
                     &mut ws.tx_payload,
                     &mut ws.rx_payload,
@@ -1580,12 +1387,9 @@ pub fn forward_escape(
             let class = rd_u32_le(top, 12);
             let status_off = if top.len() >= 0x30 { 40 } else { 28 };
             let st = if class == 0x0000 || class == 0x0041 {
-                session
-                    .engine
+                ws.engine
                     .alloc_root(
                         &mut host,
-                        &mut ws.cmdq,
-                        &mut ws.msgq,
                         &mut ws.scratch,
                         &mut ws.tx_payload,
                         &mut ws.rx_payload,
@@ -1595,12 +1399,9 @@ pub fn forward_escape(
                     )
                     .unwrap_or_else(|e| e)
             } else {
-                session
-                    .engine
+                ws.engine
                     .rm_alloc(
                         &mut host,
-                        &mut ws.cmdq,
-                        &mut ws.msgq,
                         &mut ws.scratch,
                         &mut ws.tx_payload,
                         &mut ws.rx_payload,
@@ -1626,12 +1427,10 @@ pub fn forward_escape(
                 flags: rd_u32_le(top, 20),
                 status: 0,
             };
-            let st = session
+            let st = ws
                 .engine
                 .rm_dup_object(
                     &mut host,
-                    &mut ws.cmdq,
-                    &mut ws.msgq,
                     &mut ws.scratch,
                     &mut ws.tx_payload,
                     &mut ws.rx_payload,
@@ -1655,12 +1454,10 @@ pub fn forward_escape(
                     return Some(st);
                 }
             };
-            let st = session
+            let st = ws
                 .engine
                 .map_memory_dma(
                     &mut host,
-                    &mut ws.cmdq,
-                    &mut ws.msgq,
                     &mut ws.scratch,
                     &mut ws.tx_payload,
                     &mut ws.rx_payload,
@@ -1736,6 +1533,17 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         return Ok(());
     }
 
+    // The shared-memory msgq transport carries the legacy GSP_MSG_QUEUE_ELEMENT framing only
+    // (R580/R595). R620's MCTP framing has not been ported to it, and the old BAR0-indexed
+    // ring it used does not match NVIDIA's queue protocol, so R620 boot is refused.
+    let abi = gsp_abi();
+    if abi.uses_mctp() {
+        return Err(-95);
+    }
+    let libos = LibosVersion::for_family(fw_family).ok_or(-95)?;
+    let queue_layout = GspQueueLayout::default_silicon();
+    let args_layout = GspBootArgsLayout::new(abi, libos);
+
     // Request firmware in sleepable process context before locking registers.
     let loaded = match unsafe { LoadedGspFirmware::request(pci, fw_family) } {
         Ok(fw) => {
@@ -1750,8 +1558,17 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
 
     let mut ws = HeapWorkspace::allocate()?;
     let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|e| e.0)?;
-    let wpr_dma = DmaBuffer::allocate(&mut dma, GSP_WPR_META_DMA_BYTES)?;
-    let cmdq_dma = match DmaBuffer::allocate(&mut dma, GSP_RING_BYTES as u64) {
+    let wpr_dma = match DmaBuffer::allocate(&mut dma, GSP_WPR_META_DMA_BYTES) {
+        Ok(b) => b,
+        Err(e) => {
+            // Nothing has been handed to GSP yet: close the empty context instead of
+            // leaking it (and its PCI reference) through `LinuxDma::drop`.
+            let _ = dma.close_in_place();
+            return Err(e);
+        }
+    };
+    // GspMsgQueuesInit: page table + command queue + status queue in one shared buffer.
+    let queue_dma = match DmaBuffer::allocate(&mut dma, queue_layout.total_bytes as u64) {
         Ok(b) => b,
         Err(e) => {
             wpr_dma.release(&mut dma);
@@ -1759,10 +1576,11 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             return Err(e);
         }
     };
-    let msgq_dma = match DmaBuffer::allocate(&mut dma, GSP_RING_BYTES as u64) {
+    // libos init arguments + GSP_ARGUMENTS_CACHED + task log buffers, packed.
+    let args_dma = match DmaBuffer::allocate(&mut dma, args_layout.total_bytes as u64) {
         Ok(b) => b,
         Err(e) => {
-            cmdq_dma.release(&mut dma);
+            queue_dma.release(&mut dma);
             wpr_dma.release(&mut dma);
             let _ = dma.close_in_place();
             return Err(e);
@@ -1773,8 +1591,8 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     // sysmem buffer; none of them may alias the command or message queue. The buffers are
     // owned by the heap workspace, which also keeps this frame small.
     if let Err(e) = prepare_boot_payload_dma(ws.as_mut(), &mut dma, loaded.bytes(), boot_id) {
-        msgq_dma.release(&mut dma);
-        cmdq_dma.release(&mut dma);
+        args_dma.release(&mut dma);
+        queue_dma.release(&mut dma);
         wpr_dma.release(&mut dma);
         let _ = dma.close_in_place();
         return Err(e);
@@ -1831,7 +1649,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             signature_dma: payload.1,
             crash_report_dma: payload.2,
             crash_report_size: gsp_transport::GSP_CRASH_REPORT_BYTES as u32,
-            ring_pages: GSP_RING_PAGES,
+            ring_pages: 0,
             max_poll_iters: GSP_BOOT_POLL_ITERS,
             confidential_compute: false,
         };
@@ -1851,104 +1669,98 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         dma.flush_backing(&wpr_dma.backing).map_err(|e| e.0)?;
         unsafe { nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 2) };
 
+        // GspMsgQueuesInit + kgspPopulateGspRmInitArgs + kgspSetupLibosInitArgs, all in place
+        // in the heap workspace.
+        let queue_pa = queue_dma.mapping.address;
+        state
+            .engine
+            .channel
+            .reset_in_place(abi, GSP_RPC_POLL_ITERS)
+            .map_err(status_errno)?;
+        state
+            .engine
+            .channel
+            .queue
+            .init_in_place(
+                &queue_layout,
+                &mut DmaMem {
+                    dma: &mut dma,
+                    buf: &queue_dma,
+                },
+                |i| queue_pa + (i * MSG_PAGE_BYTES) as u64,
+            )
+            .map_err(status_errno)?;
+        state.gsp_args.clear();
+        queue_layout.fill_init_arguments(&mut state.gsp_args.message_queue, queue_pa, abi);
+        // kgspPopulateGspRmInitArgs, normal boot: RmGspStackPlacement defaults to 0, which
+        // selects the DMEM stack; sr args stay zero. gpuInstance is RM's GPU instance number;
+        // nvdriver drives one GPU per session and reports instance 0.
+        state.gsp_args.dmem_stack = true;
+        state.gsp_args.gpu_instance = 0;
+        let libos_pa = args_layout
+            .write(
+                &mut DmaMem {
+                    dma: &mut dma,
+                    buf: &args_dma,
+                },
+                args_dma.mapping.address,
+                abi,
+                &state.gsp_args,
+                &mut state.rx_payload,
+            )
+            .map_err(status_errno)?;
+        // Initial async RPCs, queued before GSP starts: GSP_SET_SYSTEM_INFO and the packed
+        // registry (Dynamic BAR1 P2P, unprivileged profiling, optional ECC disable). NVIDIA
+        // sends SET_REGISTRY once, here; it is not repeated after boot.
+        let reg_cfg = nv_rs_core::gpu::gsp_rpc::GspUnlockRegistryConfig {
+            enable_resizable_bar: true,
+            enable_dyn_bar1_p2p: unsafe { nv_rs_dyn_bar1_p2p() },
+            unpriv_profiling: unsafe { nv_rs_unpriv_profiling() },
+            disable_ecc: unsafe { nv_rs_disable_ecc() },
+        };
+        let reg_len = nv_rs_core::gpu::gsp_rpc::pack_unlock_registry(reg_cfg, &mut state.tx_payload)
+            .map_err(|_| -22)?;
+        // TODO(C3): fill BAR, PCI-ID and host fields from the device; zero is a placeholder.
+        let sysinfo_len = state
+            .sysinfo
+            .encode_for(abi, None, &mut state.rx_payload)
+            .map_err(|_| -22)?;
         let mut host = KernelSequencerHost {
             regs: &mut guard,
             reg_save_area: [0; 8],
-            dma: &mut dma,
-            cmdq_dma: &cmdq_dma,
-            msgq_dma: &msgq_dma,
+            queue: DmaMem {
+                dma: &mut dma,
+                buf: &queue_dma,
+            },
         };
-        let outcome = gsp_transport::execute_gsp_boot(
+        let _d3_hot = execute_gsp_boot_msgq(
             &mut host,
             plan,
             &cfg,
-            &mut state.cmdq,
-            &mut state.msgq,
+            libos_pa,
+            &mut state.engine.channel,
             &mut state.scratch,
+            &state.rx_payload[..sysinfo_len],
+            &state.tx_payload[..reg_len],
         )
         .map_err(status_errno)?;
         drop(host);
         unsafe {
-            nv_rs_bringup_note(pci, NOTE_GSP_SEQ_CMDS, outcome.sequencer_cmds_executed);
+            nv_rs_bringup_note(
+                pci,
+                NOTE_GSP_SEQ_CMDS,
+                state.engine.channel.stats.sequencer_cmds_executed,
+            );
             nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 3);
         }
-        Ok(outcome)
+        Ok(())
     })();
 
     match outcome_res {
-        Ok(outcome) if level >= 9 => {
+        Ok(()) if level >= 9 => {
             let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
             let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-            if let Err(e) = pool.install(
-                gpu_id,
-                pci,
-                family,
-                outcome.indices,
-                dma,
-                wpr_dma,
-                cmdq_dma,
-                msgq_dma,
-                ws,
-            ) {
-                return Err(e);
-            }
-            // Push Dynamic BAR1 P2P + unprivileged profiling + optional ECC disable registry table.
-            if let Some(session) = pool
-                .sessions
-                .iter_mut()
-                .find(|s| s.active && s.gpu_id == gpu_id)
-            {
-                if !session.workspace.is_null() {
-                    let ws = unsafe { &mut *session.workspace };
-                    let reg_cfg = nv_rs_core::gpu::gsp_rpc::GspUnlockRegistryConfig {
-                        enable_resizable_bar: true,
-                        enable_dyn_bar1_p2p: unsafe { nv_rs_dyn_bar1_p2p() },
-                        unpriv_profiling: unsafe { nv_rs_unpriv_profiling() },
-                        disable_ecc: unsafe { nv_rs_disable_ecc() },
-                    };
-                    if let Ok(reg_len) = nv_rs_core::gpu::gsp_rpc::pack_unlock_registry(
-                        reg_cfg,
-                        &mut ws.tx_payload,
-                    ) {
-                        let queue = match (
-                            session.dma.as_mut(),
-                            session.cmdq_dma.as_ref(),
-                            session.msgq_dma.as_ref(),
-                        ) {
-                            (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma {
-                                dma,
-                                cmdq,
-                                msgq,
-                            }),
-                            _ => None,
-                        };
-                        let mut host = GspPciHost {
-                            pci: session.pci,
-                            reg_save_area: [0; 8],
-                            queue,
-                        };
-                        // A non-fatal SET_REGISTRY failure is tolerated as before; a fatal
-                        // GSP event during it means the session must not be kept.
-                        let reg = session.engine.rpc_call(
-                            &mut host,
-                            &mut ws.cmdq,
-                            &mut ws.msgq,
-                            &mut ws.scratch,
-                            func::SET_REGISTRY,
-                            &ws.tx_payload[..reg_len],
-                            &mut ws.rx_payload,
-                            0,
-                        );
-                        drop(host);
-                        if session.engine.fatal {
-                            let status = reg.err().unwrap_or(gsp_transport::NV_ERR_RESET_REQUIRED);
-                            session.teardown();
-                            return Err(status_errno(status));
-                        }
-                    }
-                }
-            }
-            Ok(())
+            pool.install(gpu_id, pci, family, dma, wpr_dma, queue_dma, args_dma, ws)
         }
         res => {
             // A GSP that failed to boot, or booted but will not be kept, may still be
@@ -1972,8 +1784,8 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
                     b.release(&mut dma);
                 }
                 release_radix3_data(&mut state.radix3_data, &mut dma);
-                msgq_dma.release(&mut dma);
-                cmdq_dma.release(&mut dma);
+                args_dma.release(&mut dma);
+                queue_dma.release(&mut dma);
                 wpr_dma.release(&mut dma);
                 let _ = dma.close_in_place();
             }

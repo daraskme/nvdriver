@@ -11,7 +11,7 @@
 //! ([`GspBootArgsLayout`]) with the same alignment, which keeps the boot path's DMA slot count
 //! low. GSP-RM only ever sees the physical addresses written here.
 use super::gsp_boot::GspFirmwareChipFamily;
-use super::gsp_msgq::QueueMemory;
+use super::gsp_msgq::{zero_fill, QueueMemory};
 use super::gsp_rpc::{GspAbiVersion, GspArgumentsCached};
 use nv_rs_abi::NvStatus;
 
@@ -28,19 +28,9 @@ pub const LIBOS_MEMORY_REGION_LOC_SYSMEM: u8 = 1;
 /// struct fits); its `RMARGS` entry reports this size.
 pub const GSP_ARGUMENTS_BUFFER_BYTES: usize = 0x1000;
 
-/// `_kgspGenerateInitArgId`: up to eight characters, first character most significant.
-pub const fn libos_id8(name: &[u8]) -> u64 {
-    let mut id = 0u64;
-    let mut i = 0;
-    while i < name.len() && i < 8 {
-        if name[i] == 0 {
-            break;
-        }
-        id = (id << 8) | name[i] as u64;
-        i += 1;
-    }
-    id
-}
+/// `_kgspGenerateInitArgId`: up to eight characters, first character most significant
+/// (the encoder `gsp_boot` already has).
+pub use super::gsp_boot::encode_libos_id8 as libos_id8;
 
 /// `kgspGetLibosVersion`: TU10x/TU11x/GA100 run libos2; GA102 and later run libos3, which
 /// also has the kernel log (`kgspHasLibosKernelLogging`).
@@ -152,29 +142,26 @@ impl GspBootArgsLayout {
     ///
     /// Returns the device address to program into `NV_PGSP_FALCON_MAILBOX0/1` (Turing,
     /// `kgspProgramLibosBootArgsAddr_TU102`): the init-argument page.
+    ///
+    /// `staging` (at least `GSP_ARGUMENTS_CACHED_BYTES_595` bytes) holds the encoded
+    /// `GSP_ARGUMENTS_CACHED`; it is caller-provided so kernel callers can use heap memory.
     pub fn write(
         &self,
         mem: &mut impl QueueMemory,
         base_pa: u64,
         abi: GspAbiVersion,
         gsp_args: &GspArgumentsCached,
+        staging: &mut [u8],
     ) -> Result<u64, NvStatus> {
-        let zero = [0u8; 64];
-        let mut off = 0;
-        while off < self.total_bytes {
-            let n = (self.total_bytes - off).min(zero.len());
-            mem.write(off, &zero[..n])?;
-            off += n;
-        }
+        zero_fill(mem, 0, self.total_bytes)?;
         for (i, _) in self.logs.iter().enumerate() {
             let pa = base_pa + self.log_offsets[i] as u64;
             mem.write(self.log_offsets[i] + 8, &pa.to_le_bytes())?;
         }
-        let mut args = [0u8; 0x88];
         let n = gsp_args
-            .encode_for(abi, &mut args)
+            .encode_for(abi, staging)
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        mem.write(self.gsp_args_offset, &args[..n])?;
+        mem.write(self.gsp_args_offset, &staging[..n])?;
         let mut idx = 0usize;
         for (i, l) in self.logs.iter().enumerate() {
             let pa = base_pa + self.log_offsets[i] as u64;
@@ -299,8 +286,9 @@ mod tests {
             ..GspArgumentsCached::default()
         };
         let mut mem = Mem(vec![0xcc; layout.total_bytes]);
+        let mut staging = [0u8; 0x100];
         let mailbox = layout
-            .write(&mut mem, base, GspAbiVersion::R595, &args)
+            .write(&mut mem, base, GspAbiVersion::R595, &args, &mut staging)
             .unwrap();
         assert_eq!(mailbox, base);
         let b = &mem.0;
