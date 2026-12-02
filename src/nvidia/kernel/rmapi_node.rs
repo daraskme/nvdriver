@@ -1550,10 +1550,28 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
     #[cfg(not(nv_rs_edu_guest))]
     {
         let params_slice = block(params, params_length);
+        // escape.c `NV_CTL_DEVICE_ONLY`: client (root) allocations only on the control node.
+        if crate::gsp_bringup::any_active_session()
+            && escape == 0x2b
+            && !control_node
+            && top.len() >= 0x10
+            && crate::gsp_bringup::is_root_class(u32::from_le_bytes([
+                top[12], top[13], top[14], top[15],
+            ]))
+        {
+            return EINVAL;
+        }
         // Turing–Blackwell live GSP-RM RPC forwarding (`ALLOC`/`CONTROL`/`FREE`/`DUP_OBJECT`/`MAP_MEMORY_DMA`).
         if crate::gsp_bringup::any_active_session()
             && matches!(escape, 0x29 | 0x2a | 0x2b | 0x34 | 0x57)
-            && crate::gsp_bringup::forward_escape(0, escape, top, params_slice).is_some()
+            && crate::gsp_bringup::forward_escape(
+                0,
+                owner,
+                control_node,
+                escape,
+                top,
+                params_slice,
+            ).is_some()
         {
             return 0;
         }
@@ -1668,6 +1686,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
     }
     #[cfg(not(nv_rs_edu_guest))]
     {
+        // The file's GSP-RM root clients go first, as NVIDIA frees a closing file's clients.
+        crate::gsp_bringup::free_clients_of(owner);
         (&mut *node).close_full(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), owner) as i32
     }
     #[cfg(nv_rs_edu_guest)]

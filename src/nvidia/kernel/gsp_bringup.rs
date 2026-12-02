@@ -243,6 +243,102 @@ pub(crate) struct GspWorkspace {
     sysinfo: GspSetSystemInfo,
     /// GSP-RM's internal client/device/subdevice handles from `GET_GSP_STATIC_INFO`.
     static_handles: GspStaticInfoHandles,
+    /// Root clients forwarded to GSP-RM, by the RM API file that allocated them, so closing
+    /// that file frees them (NVIDIA's `RmFreeUnusedClients`). Handle `0` marks a free entry.
+    clients: [GspClientRecord; GSP_MAX_CLIENTS],
+    /// Next index tried for a generated client handle (`RS_CLIENT_HANDLE_BASE + n`).
+    next_client: u32,
+    /// Where the next close starts retrying orphaned clients, so one that keeps failing does
+    /// not starve the ones after it.
+    orphan_cursor: usize,
+}
+
+/// One root client a file created in GSP-RM.
+#[derive(Clone, Copy)]
+struct GspClientRecord {
+    owner: u64,
+    handle: u32,
+    /// Its file closed but the free could not be confirmed: retried at the next close, and
+    /// no file may use it meanwhile.
+    orphaned: bool,
+}
+
+const NO_CLIENT: GspClientRecord = GspClientRecord {
+    owner: 0,
+    handle: 0,
+    orphaned: false,
+};
+
+/// Root clients tracked per GSP session; an allocation past this fails with
+/// `NV_ERR_INSUFFICIENT_RESOURCES` rather than create a client nothing would free.
+const GSP_MAX_CLIENTS: usize = 4096;
+/// `RS_CLIENT_HANDLE_BASE`: handles resserv hands out for clients created without one (GSP-RM's
+/// own internal clients use `RS_CLIENT_INTERNAL_HANDLE_BASE`, `0xC1E00000`).
+const RS_CLIENT_HANDLE_BASE: u32 = 0xC1D0_0000;
+const RS_CLIENT_HANDLE_DECODE_MASK: u32 = 0x10_0000 - 1;
+const RS_CLIENT_HANDLE_BUCKET_COUNT: u32 = 0x400;
+
+const NV_ERR_INVALID_CLIENT: NvStatus = NvStatus(0x23);
+const NV_ERR_INVALID_OBJECT_HANDLE: NvStatus = NvStatus(0x33);
+const NV_ERR_OBJECT_NOT_FOUND: NvStatus = NvStatus(0x57);
+const NV_ERR_INSERT_DUPLICATE_NAME: NvStatus = NvStatus(0x19);
+const RS_CLIENT_HANDLE_BUCKET_MASK: u32 = RS_CLIENT_HANDLE_BUCKET_COUNT - 1;
+
+impl GspWorkspace {
+    fn free_client_slot(&self) -> Option<usize> {
+        self.clients.iter().position(|c| c.handle == 0)
+    }
+
+    fn has_client(&self, handle: u32) -> bool {
+        self.clients.iter().any(|c| c.handle == handle)
+    }
+
+    /// `true` if `handle` is a tracked client that `owner` may not use: another file's, or
+    /// one left orphaned by a close (rmclientValidate's OS-info check).
+    fn client_denied(&self, handle: u32, owner: u64) -> bool {
+        handle != 0
+            && self
+                .clients
+                .iter()
+                .any(|c| c.handle == handle && (c.orphaned || c.owner != owner))
+    }
+
+    /// `true` if `handle` is a tracked client a close left orphaned (no request may use it,
+    /// as a duplication source either).
+    fn client_orphaned(&self, handle: u32) -> bool {
+        handle != 0 && self.clients.iter().any(|c| c.handle == handle && c.orphaned)
+    }
+
+    /// `_serverCreateEntryAndLockForNewClient` with `hClient == 0`: from the current index,
+    /// the first handle free in its bucket (stepping by the bucket count), the index then
+    /// moving on by one; `None` once every bucket was tried.
+    fn generate_client_handle(&mut self) -> Option<u32> {
+        let mut index = self.next_client & RS_CLIENT_HANDLE_DECODE_MASK;
+        let bucket_init = index & RS_CLIENT_HANDLE_BUCKET_MASK;
+        loop {
+            let mut handle = RS_CLIENT_HANDLE_BASE + index;
+            index = (index + 1) & RS_CLIENT_HANDLE_DECODE_MASK;
+            // As resserv: back at the first bucket fails before this candidate is tried.
+            if index & RS_CLIENT_HANDLE_BUCKET_MASK == bucket_init {
+                return None;
+            }
+            while handle <= RS_CLIENT_HANDLE_BASE + RS_CLIENT_HANDLE_DECODE_MASK
+                && self.has_client(handle)
+            {
+                handle += RS_CLIENT_HANDLE_BUCKET_COUNT;
+            }
+            if handle <= RS_CLIENT_HANDLE_BASE + RS_CLIENT_HANDLE_DECODE_MASK {
+                self.next_client = index;
+                return Some(handle);
+            }
+        }
+    }
+
+    fn forget_client(&mut self, handle: u32) {
+        for c in self.clients.iter_mut().filter(|c| c.handle == handle) {
+            *c = NO_CLIENT;
+        }
+    }
 }
 
 struct HeapWorkspace(NonNull<GspWorkspace>);
@@ -1371,10 +1467,94 @@ pub fn park_runtime_session(pci: *mut c_void) {
     }
 }
 
+/// Frees in GSP-RM every root client the RM API file `owner` created, as NVIDIA's
+/// `RmFreeUnusedClients` does when a file closes, and retries clients earlier closes could not
+/// free. Called with the RM API node lock held (lock order: node lock, then the session pool).
+/// A free that GSP-RM does not confirm leaves the client orphaned (unusable, retried next
+/// time); after a transport failure (such as a timeout) the rest of this close's clients are
+/// orphaned without waiting again, so one close holds the locks for at most one timeout per
+/// session. A fatal session takes no RPCs: its clients go when it is torn down.
+#[inline(never)]
+pub fn free_clients_of(owner: u64) {
+    let mut guard = PoolGuard::lock();
+    for session in guard.pool().sessions.iter_mut() {
+        if !session.active || session.pci.is_null() || session.workspace.is_null() {
+            continue;
+        }
+        let queue = match (session.dma.as_mut(), session.queue_dma.as_ref()) {
+            (Some(dma), Some(buf)) => Some(DmaMem { dma, buf }),
+            _ => None,
+        };
+        let mut host = GspPciHost {
+            pci: session.pci,
+            reg_save_area: [0; 8],
+            queue,
+        };
+        let ws = unsafe { &mut *session.workspace };
+        let mut transport_failed = false;
+        // Starting where the last transport failure stopped, so every orphan gets its turn.
+        let start = ws.orphan_cursor % GSP_MAX_CLIENTS;
+        for step in 0..GSP_MAX_CLIENTS {
+            let i = (start + step) % GSP_MAX_CLIENTS;
+            let record = ws.clients[i];
+            if record.handle == 0 || !(record.orphaned || record.owner == owner) {
+                continue;
+            }
+            if ws.engine.channel.fatal {
+                ws.clients[i] = NO_CLIENT;
+                continue;
+            }
+            let freed = if transport_failed {
+                false
+            } else {
+                match ws.engine.rm_free(
+                    &mut host,
+                    &mut ws.scratch,
+                    &mut ws.tx_payload,
+                    &mut ws.rx_payload,
+                    record.handle,
+                    record.handle,
+                ) {
+                    // Gone either way: freed now, or no longer known to GSP-RM (a retry after an
+                    // earlier free whose reply was lost). INVALID_CLIENT is not proof: RM also
+                    // returns it for a client that exists but fails validation.
+                    Ok(st) => {
+                        st == NvStatus::OK
+                            || st == NV_ERR_INVALID_OBJECT_HANDLE
+                            || st == NV_ERR_OBJECT_NOT_FOUND
+                    }
+                    Err(_) => {
+                        transport_failed = true;
+                        ws.orphan_cursor = (i + 1) % GSP_MAX_CLIENTS;
+                        false
+                    }
+                }
+            };
+            ws.clients[i] = if freed {
+                NO_CLIENT
+            } else {
+                GspClientRecord {
+                    owner: 0,
+                    handle: record.handle,
+                    orphaned: true,
+                }
+            };
+        }
+    }
+}
+
+pub(crate) fn is_root_class(class: u32) -> bool {
+    // NV01_ROOT, NV01_ROOT_NON_PRIV, NV01_ROOT_CLIENT
+    matches!(class, 0x0000 | 0x0001 | 0x0041)
+}
+
 /// Writes `NV_ERR_INVALID_STATE` into a forwardable escape's status field.
 fn refuse_ambiguous_escape(escape: u32, top: &mut [u8]) -> Option<NvStatus> {
-    const NV_ERR_INVALID_STATE: NvStatus = NvStatus(0x40);
-    let st = NV_ERR_INVALID_STATE;
+    refuse_escape(escape, top, NvStatus(0x40))
+}
+
+/// Writes `st` into a forwardable escape's status field without forwarding it.
+fn refuse_escape(escape: u32, top: &mut [u8], st: NvStatus) -> Option<NvStatus> {
     match escape {
         0x29 if top.len() >= 0x10 => wr_u32_le(top, 12, st.0),
         0x2a if top.len() >= 0x20 => wr_u32_le(top, 28, st.0),
@@ -1425,6 +1605,8 @@ pub fn teardown_all_gsp_sessions() {
 #[inline(never)]
 pub fn forward_escape(
     gpu_id: u32,
+    owner: u64,
+    control_node: bool,
     escape: u32,
     top: &mut [u8],
     params: &mut [u8],
@@ -1451,6 +1633,16 @@ pub fn forward_escape(
         queue,
     };
     let ws = unsafe { &mut *session.workspace };
+    // rmclientValidate: a tracked client belongs to the file that created it. (The root alloc
+    // arm checks its own handle; untracked handles, such as GSP-RM's internal ones, pass.)
+    let is_root_alloc = escape == 0x2b && top.len() >= 0x10 && is_root_class(rd_u32_le(top, 12));
+    if !is_root_alloc && top.len() >= 4 && ws.client_denied(rd_u32_le(top, 0), owner) {
+        return refuse_escape(escape, top, NV_ERR_INVALID_CLIENT);
+    }
+    // DUP_OBJECT's source may be another file's client (sharing), but not an orphaned one.
+    if escape == 0x34 && top.len() >= 0x1c && ws.client_orphaned(rd_u32_le(top, 12)) {
+        return refuse_escape(escape, top, NV_ERR_INVALID_CLIENT);
+    }
     let status = match escape {
         // NV_ESC_RM_FREE (0x29, 0x10 bytes: hRoot, hObjectParent, hObjectOld, status)
         0x29 if top.len() >= 0x10 => {
@@ -1467,6 +1659,10 @@ pub fn forward_escape(
                     object,
                 )
                 .unwrap_or_else(|e| e);
+            // Freeing the client itself (hObjectOld == hRoot) ends it in GSP-RM.
+            if st == NvStatus::OK && object == client {
+                ws.forget_client(client);
+            }
             wr_u32_le(top, 12, st.0);
             Some(st)
         }
@@ -1498,18 +1694,62 @@ pub fn forward_escape(
             let object = rd_u32_le(top, 8);
             let class = rd_u32_le(top, 12);
             let status_off = if top.len() >= 0x30 { 40 } else { 28 };
-            let st = if class == 0x0000 || class == 0x0041 {
-                ws.engine
+            let st = if is_root_class(class) {
+                // escape.c: client allocations are control-node only (the caller fails them
+                // with -EINVAL elsewhere) and forced to NV01_ROOT_CLIENT.
+                if !control_node {
+                    return None;
+                }
+                wr_u32_le(top, 12, 0x0041);
+                // `_rmAlloc` → `serverAllocClient` in the stock build (RS_COMPATABILITY_MODE=1):
+                // the requested client handle is hRoot; 0 asks RM to generate one. The handle
+                // is returned in hObjectNew and in the allocation parameters' first word.
+                let handle = if client != 0 {
+                    client
+                } else if let Some(h) = ws.generate_client_handle() {
+                    h
+                } else {
+                    wr_u32_le(top, status_off, NvStatus::INSUFFICIENT_RESOURCES.0);
+                    return Some(NvStatus::INSUFFICIENT_RESOURCES);
+                };
+                if ws.has_client(handle) {
+                    // serverAllocClient: the handle already exists.
+                    wr_u32_le(top, status_off, NV_ERR_INSERT_DUPLICATE_NAME.0);
+                    return Some(NV_ERR_INSERT_DUPLICATE_NAME);
+                }
+                // _clientAllocResourceHelper: a client's parent is 0 or the client itself.
+                if parent != 0 && parent != handle {
+                    wr_u32_le(top, status_off, NV_ERR_OBJECT_NOT_FOUND.0);
+                    return Some(NV_ERR_OBJECT_NOT_FOUND);
+                }
+                let Some(slot) = ws.free_client_slot() else {
+                    wr_u32_le(top, status_off, NvStatus::INSUFFICIENT_RESOURCES.0);
+                    return Some(NvStatus::INSUFFICIENT_RESOURCES);
+                };
+                let st = ws
+                    .engine
                     .alloc_root(
                         &mut host,
                         &mut ws.scratch,
                         &mut ws.tx_payload,
                         &mut ws.rx_payload,
-                        client,
+                        handle,
                         0,
                         b"nvidia-rs",
                     )
-                    .unwrap_or_else(|e| e)
+                    .unwrap_or_else(|e| e);
+                if st == NvStatus::OK {
+                    ws.clients[slot] = GspClientRecord {
+                        owner,
+                        handle,
+                        orphaned: false,
+                    };
+                    wr_u32_le(top, 8, handle);
+                    if params.len() >= 4 {
+                        wr_u32_le(params, 0, handle);
+                    }
+                }
+                st
             } else {
                 ws.engine
                     .rm_alloc(
