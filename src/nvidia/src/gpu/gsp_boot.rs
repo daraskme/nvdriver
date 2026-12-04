@@ -1207,7 +1207,8 @@ impl GspFirmwareChipFamily {
             (ArchFamily::Hopper, _) => Self::Gh100,
             (ArchFamily::Blackwell1, 0xb) => Self::Gb10y,
             (ArchFamily::Blackwell1, _) => Self::Gb10x,
-            (ArchFamily::Blackwell2, 0xb) => Self::Gb20y,
+            // `nv_firmware_get_chip_family`: GB2XX impl >= GB20B (GB20B, GB20C) is gb20y.
+            (ArchFamily::Blackwell2, 0xb..) => Self::Gb20y,
             (ArchFamily::Blackwell2 | ArchFamily::Rubin, _) => Self::Gb20x,
             _ => Self::Null,
         }

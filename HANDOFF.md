@@ -4,7 +4,22 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
-## 0. Latest status (2026-11-28 04:00 UTC)
+## 0. Latest status
+
+### 2026-12-02 — RTX PRO 6000 Blackwell workstation (`darask-N7-Z690`, not geodd03)
+
+- This checkout now also runs on a desktop whose **only** GPU is an RTX PRO 6000
+  Blackwell (GB202) driving the display on stock **595.99.02**. Do not `insmod`, rebind,
+  or stop GPU jobs there without the user's explicit yes; skip `validate_all.sh`'s `live` step.
+- Goal: faster LLM inference. Environment, the Blackwell gaps (no 595 GSP ABI, no FSP
+  COT boot path, no GH100/GB GSP reset), the new `tools/blackwell/llm_driver_bench`,
+  and the phased plan: `reports/blackwell-rtxpro6000-phase0.md`.
+- Host now boots with `iommu=pt` (two operator reboots done 2026-12-02/03). PCIe once
+  trained only Gen1 on one boot (root-port target 2.5 GT/s); check the link under load
+  after every boot. Current state, R595 GSP work, Codex review rounds and next steps:
+  `reports/blackwell-rtxpro6000-resume.md`.
+
+### 2026-11-28 04:00 UTC
 
 - **BUMPED `nvdriver`'S TURING–BLACKWELL–RUBIN GSP-RM PATH TO NVIDIA `620.70.06` (`nvidia_rs.ko` SHA-256 `eb330d03fd3e77f5d681986cde00c6c5520f50ab0e11d7381aabb7e43f708d6f`): `19/19` 620.70.06 C-HEADER PARITY ORACLE + `30/30 validate_all.sh` (`863` TESTS) + `119/119 mock_gv100_diff.py` (`0` DIFFS) + `76/76` UVM + `1/1` MODESET + `10/10` KERNEL ABI (`largest_stack: 1000`)!**
   - **620.70.06 MCTP + NVDM + GMCAPI GSP-RM Transport (`src/nvidia/src/gpu/gsp_rpc.rs`, `gsp_transport.rs`, `gsp_image.rs`, `gsp_boot.rs`, `kernel/gsp_bringup.rs`):**

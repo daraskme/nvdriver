@@ -25,6 +25,7 @@ int nv_rs_pci_negotiate_dma(struct nv_rs_pci *pci, unsigned int bits);
 int nv_rs_pci_dma_acquire(struct nv_rs_pci *pci, unsigned int bits);
 void nv_rs_pci_dma_release(struct nv_rs_pci *pci);
 int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable);
+int nv_rs_pci_wait_no_pending(struct nv_rs_pci *pci, u32 timeout_us);
 /* Process-context metadata lookup only; acquires/releases the target PCI ref.
  * Inputs stay wide until validated, before PCI_DEVFN can truncate them. */
 int nv_rs_pci_function_present(struct nv_rs_pci *pci, u32 domain, u32 bus,
@@ -38,6 +39,8 @@ void nv_rs_pci_bar2_unmap(struct nv_rs_pci *pci);
 int nv_rs_pci_bar2_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_bar2_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
 int nv_rs_pci_bar1_bytes(struct nv_rs_pci *pci, u64 *bytes);
+struct nv_rs_host_pci_info;
+int nv_rs_pci_host_info(struct nv_rs_pci *pci, struct nv_rs_host_pci_info *out);
 int nv_rs_pci_bar1_map(struct nv_rs_pci *pci, u64 offset, u64 bytes);
 void nv_rs_pci_bar1_unmap(struct nv_rs_pci *pci);
 int nv_rs_pci_bar1_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);

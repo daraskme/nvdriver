@@ -1,0 +1,18 @@
+{
+  "unit": "GB/s (1e9 B/s)",
+  "rows": [
+    {"size_mib": 1, "h2d_pinned": 34.60, "d2h_pinned": 42.56, "h2d_writecombined": 41.27, "h2d_pageable": 18.83},
+    {"size_mib": 2, "h2d_pinned": 33.00, "d2h_pinned": 44.34, "h2d_writecombined": 37.62, "h2d_pageable": 18.91},
+    {"size_mib": 4, "h2d_pinned": 37.33, "d2h_pinned": 46.20, "h2d_writecombined": 42.29, "h2d_pageable": 20.56},
+    {"size_mib": 8, "h2d_pinned": 36.92, "d2h_pinned": 38.30, "h2d_writecombined": 36.68, "h2d_pageable": 20.39},
+    {"size_mib": 16, "h2d_pinned": 33.32, "d2h_pinned": 29.29, "h2d_writecombined": 32.25, "h2d_pageable": 20.18},
+    {"size_mib": 32, "h2d_pinned": 31.91, "d2h_pinned": 36.70, "h2d_writecombined": 36.06, "h2d_pageable": 10.28},
+    {"size_mib": 64, "h2d_pinned": 29.76, "d2h_pinned": 34.09, "h2d_writecombined": 38.75, "h2d_pageable": 12.89},
+    {"size_mib": 128, "h2d_pinned": 32.33, "d2h_pinned": 37.45, "h2d_writecombined": 32.06, "h2d_pageable": 13.35},
+    {"size_mib": 256, "h2d_pinned": 36.54, "d2h_pinned": 43.05, "h2d_writecombined": 39.01, "h2d_pageable": 13.22},
+    {"size_mib": 512, "h2d_pinned": 38.62, "d2h_pinned": 44.73, "h2d_writecombined": 39.75, "h2d_pageable": 9.95},
+    {"size_mib": 1024, "h2d_pinned": 33.29, "d2h_pinned": 30.36, "h2d_writecombined": 31.50, "h2d_pageable": 10.19},
+    {"size_mib": 2048, "h2d_pinned": 34.32, "d2h_pinned": 42.48, "h2d_writecombined": 34.67, "h2d_pageable": 12.16},
+    {"size_mib": 4096, "h2d_pinned": 32.56, "d2h_pinned": 42.09, "h2d_writecombined": 35.87, "h2d_pageable": 11.51}
+  ]
+}

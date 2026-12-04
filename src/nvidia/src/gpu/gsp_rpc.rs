@@ -53,20 +53,26 @@ pub const fn msgq_head_reg(queue_id: u32) -> Option<u32> {
 }
 
 /// GSP-RM wire protocol ABI version (`R580` = 580.178.04 legacy 0x30 XOR-checksum framing;
-/// `R620` = 620.70.06 MCTP + NVDM + GMCAPI framing from `message_queue_priv.h`).
+/// `R620` = 620.70.06 MCTP + NVDM + GMCAPI framing from `message_queue_priv.h`;
+/// `R595` = 595.99.02: R580's `GSP_MSG_QUEUE_ELEMENT` framing carried over LibOS `msgq`
+/// shared-memory queues, with 595's RPC/event numbering and init arguments — see
+/// `gsp_boot_r595`; the page-ring helpers in `gsp_transport` refuse it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GspAbiVersion {
     /// NVIDIA 580.178.04 (`0x30`-byte `GSP_MSG_QUEUE_ELEMENT` with XOR-fold checksum).
     R580,
     /// NVIDIA 620.70.06 (MCTP + NVDM transport header, optional 16B CC AEAD tag, GMCAPI + vGPU RPC).
     R620,
+    /// NVIDIA 595.99.02 (`GSP_MSG_QUEUE_ELEMENT` over `msgq`, no MCTP/NVDM; see
+    /// `gsp_boot_r595` and `reports/blackwell-rtxpro6000-phase0.md`).
+    R595,
 }
 
 /// Default GSP-RM ABI for Turing–Blackwell–Rubin (`620.70.06`).
 pub const DEFAULT_GSP_ABI: GspAbiVersion = GspAbiVersion::R620;
 
 impl GspAbiVersion {
-    /// Parses the `gsp_abi` module parameter, which takes only `580` or `620`.
+    /// Parses the `gsp_abi` module parameter, which takes only `580`, `595` or `620`.
     ///
     /// Anything else is rejected rather than coerced: the value selects how bytes
     /// are framed on the GSP queues, so a typo must not silently switch protocols.
@@ -74,6 +80,7 @@ impl GspAbiVersion {
         match value {
             580 => Some(Self::R580),
             620 => Some(Self::R620),
+            595 => Some(Self::R595),
             _ => None,
         }
     }
@@ -182,6 +189,8 @@ pub mod func {
     pub const CTRL_FIFO_VGPU_SWRUNLIST_CHANNEL_UPDATE: u32 = 231;
     pub const SEND_GUEST_STUN_COMPLETION: u32 = 232;
     pub const NUM_FUNCTIONS_620: u32 = 233;
+    /// 595.99.02 ends after `INIT_GSP_TRACE_CRASH_BUFFER` (228).
+    pub const NUM_FUNCTIONS_595: u32 = 229;
 }
 
 /// Exact 580.178.04 & 620.70.06 `NV_VGPU_MSG_EVENT_*` IDs (`rpc_global_enums.h`).
@@ -194,6 +203,7 @@ pub mod event {
     pub const MMU_FAULT_QUEUED: u32 = 0x1005;
     pub const OS_ERROR_LOG: u32 = 0x1006;
     pub const UCODE_LIBOS_PRINT: u32 = 0x100c;
+    pub const PFM_REQ_HNDLR_STATE_SYNC_CALLBACK: u32 = 0x101a;
     pub const GSP_LOCKDOWN_NOTICE: u32 = 0x101c;
     pub const GSP_POST_NOCAT_RECORD: u32 = 0x1020;
     pub const FECS_ERROR: u32 = 0x1021;
@@ -212,6 +222,8 @@ pub mod event {
     pub const GPU_GFM_STATE_CHANGE: u32 = 0x102c;
     pub const NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE: u32 = 0x102d;
     pub const NUM_EVENTS_620: u32 = 0x102e;
+    /// 595.99.02 ends after `PMU_HALTED` (`0x1029`).
+    pub const NUM_EVENTS_595: u32 = 0x102a;
 }
 
 /// GSP-RM boot RPC phase progression (`GSP_SET_SYSTEM_INFO` -> `SET_REGISTRY` ->
@@ -1029,13 +1041,15 @@ impl AllocMemoryHeader {
 /// Exact 56-byte `MAP_MEMORY_DMA` payload (`func::MAP_MEMORY_DMA = 0x0e`, `_nv054844rm` `[A]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MapMemoryDmaPayload {
-    pub client: u32,     // +0x00 (RPC +0x20)
-    pub device: u32,     // +0x04 (RPC +0x24)
-    pub dma: u32,        // +0x08 (RPC +0x28)
-    pub memory: u32,     // +0x0c (RPC +0x2c)
-    pub offset: u64,     // +0x10 (RPC +0x30)
-    pub length: u64,     // +0x18 (RPC +0x38)
-    pub flags: u32,      // +0x20 (RPC +0x40)
+    pub client: u32, // +0x00 (RPC +0x20)
+    pub device: u32, // +0x04 (RPC +0x24)
+    pub dma: u32,    // +0x08 (RPC +0x28)
+    pub memory: u32, // +0x0c (RPC +0x2c)
+    pub offset: u64, // +0x10 (RPC +0x30)
+    pub length: u64, // +0x18 (RPC +0x38)
+    pub flags: u32,  // +0x20 (RPC +0x40)
+    /// `NVOS46_PARAMETERS_v2C_05.kindOverride` (+0x24).
+    pub kind_override: u32,
     pub dma_offset: u64, // +0x28 (RPC +0x48, in/out)
 }
 
@@ -1052,6 +1066,7 @@ impl MapMemoryDmaPayload {
         wr_u64(out, 0x10, self.offset);
         wr_u64(out, 0x18, self.length);
         wr_u32(out, 0x20, self.flags);
+        wr_u32(out, 0x24, self.kind_override);
         wr_u64(out, 0x28, self.dma_offset);
         Ok(MAP_MEMORY_DMA_PAYLOAD_BYTES)
     }
@@ -1068,6 +1083,7 @@ impl MapMemoryDmaPayload {
             offset: rd_u64(bytes, 0x10),
             length: rd_u64(bytes, 0x18),
             flags: rd_u32(bytes, 0x20),
+            kind_override: rd_u32(bytes, 0x24),
             dma_offset: rd_u64(bytes, 0x28),
         })
     }
@@ -1736,11 +1752,15 @@ mod tests {
             offset: 0x1000,
             length: 0x20000,
             flags: 0x3,
+            kind_override: 0xfe,
             dma_offset: 0x0000_7f00_0000_0000,
         };
         let n = mdma.encode(&mut buf).unwrap();
         assert_eq!(n, MAP_MEMORY_DMA_PAYLOAD_BYTES);
         assert_eq!(MapMemoryDmaPayload::decode(&buf[..n]).unwrap(), mdma);
+        // NVOS46_PARAMETERS_v2C_05: kindOverride 0x24, dmaOffset 0x28, status 0x30.
+        assert_eq!(rd_u32(&buf, 0x24), 0xfe);
+        assert_eq!(rd_u64(&buf, 0x28), 0x0000_7f00_0000_0000);
 
         // 4. UNLOADING_GUEST_DRIVER v1 (0x2f, 8 bytes, _nv054924rm)
         let unload = UnloadingGuestDriverPayload {
@@ -1840,15 +1860,21 @@ mod tests {
     }
 
     #[test]
-    fn gsp_abi_module_param_accepts_580_and_620_only() {
+    fn gsp_abi_module_param_accepts_580_595_and_620_only() {
         assert_eq!(
             GspAbiVersion::from_module_param(580),
             Some(GspAbiVersion::R580)
         );
         assert_eq!(
+            GspAbiVersion::from_module_param(595),
+            Some(GspAbiVersion::R595)
+        );
+        assert_eq!(
             GspAbiVersion::from_module_param(620),
             Some(GspAbiVersion::R620)
         );
+        assert_eq!(GspAbiVersion::from_module_param(590), None);
+        assert_eq!(GspAbiVersion::from_module_param(599), None);
         // Everything that is not 580 used to select R620 silently.
         assert_eq!(GspAbiVersion::from_module_param(0), None);
         assert_eq!(GspAbiVersion::from_module_param(1), None);

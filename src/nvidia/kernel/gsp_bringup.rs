@@ -29,8 +29,8 @@ use nv_rs_core::{
     gpu::{
         chip_arch::{ArchFamily, BootId},
         gsp_boot::{
-            reset_gsp_falcon, reset_gsp_falcon_applies_to, GspFirmwareChipFamily, GspFwWprMeta,
-            GspRadix3Layout, PageRun,
+            reset_gsp_falcon, reset_gsp_falcon_applies_to, GspBootstrapClass,
+            GspFirmwareChipFamily, GspFwWprMeta, GspRadix3Layout, PageRun,
         },
         gsp_image,
         gsp_rpc::{
@@ -41,6 +41,10 @@ use nv_rs_core::{
             MSG_ELEM_HEADER_BYTES, MSG_ELEM_HDR_620_NO_ENC, MSG_PAGE_BYTES, RM_ALLOC_HEADER_BYTES,
             RM_CONTROL_HEADER_BYTES, RPC_HEADER_BYTES, UNLOADING_GUEST_DRIVER_V1_BYTES,
         },
+        gsp_boot_args::{log_regions, LibosVersion, LIBOS_INIT_ARGS_BYTES},
+        gsp_boot_r595::{execute_gsp_boot_r595, R595BootDma},
+        gsp_msgq::{GspRpcQueue, QueueMem, ELEMENT_BUF_BYTES},
+        gsp_queues::SharedQueueLayout,
         gsp_sequencer::SequencerHost,
         gsp_transport::{self, GspBootConfig, RingIndices, PRIMARY_QUEUE_ID},
         registers::RegisterIo,
@@ -61,8 +65,9 @@ const GSP_WPR_META_DMA_BYTES: u64 = 0x1000;
 /// run size is only an allocator choice: this keeps the ~30 MB `.fwimage` from ever needing a
 /// single contiguous allocation while staying far below the per-context DMA slot count.
 const GSP_RADIX3_CHUNK_BYTES: u64 = 0x20_0000;
-/// Runs needed to cover 64 MiB of firmware data at [`GSP_RADIX3_CHUNK_BYTES`].
-const GSP_RADIX3_MAX_CHUNKS: usize = 32;
+/// Runs of firmware data at [`GSP_RADIX3_CHUNK_BYTES`]: 80 MiB. 595.99.02's
+/// `gsp_ga10x.bin` carries a 72.8 MB `.fwimage` (35 runs), so the former 32 refused it.
+const GSP_RADIX3_MAX_CHUNKS: usize = 40;
 const GSP_DEFAULT_FB_SIZE: u64 = 16u64 << 30;
 const GSP_BOOT_POLL_ITERS: u32 = 100_000;
 const GSP_RPC_POLL_ITERS: u32 = 100_000;
@@ -74,6 +79,13 @@ const NOTE_GSP_FAMILY: u32 = 0x4753_0002;
 const NOTE_GSP_FW_STATUS: u32 = 0x4753_0003;
 const NOTE_GSP_SEQ_CMDS: u32 = 0x4753_0004;
 const NOTE_GSP_UNLOAD: u32 = 0x4753_0005;
+/// R595 boot-path unload: bit 0 HALTED observed, bit 1 processor suspended.
+const NOTE_GSP_UNLOAD_STATE: u32 = 0x4753_0006;
+/// Post-INIT_DONE RPCs: +0 FB MiB, +1 internal client handle, +2 failure status,
+/// +3 negotiated VGX version (major << 8 | minor).
+const NOTE_GSP_STATIC_INFO: u32 = 0x4753_0020;
+/// GB20x FSP start failure evidence (`Gb20xDiag`), one note per field.
+const NOTE_GB20X_DIAG: u32 = 0x4753_0010;
 
 static mut GSP_ABI: GspAbiVersion = DEFAULT_GSP_ABI;
 
@@ -101,6 +113,7 @@ extern "C" {
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
+    fn nv_rs_bringup_dump(pci: *mut c_void, tag: *const u8, tag_len: u32, offset: u32, line: *const u8);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
@@ -239,7 +252,48 @@ pub(crate) struct GspWorkspace {
     bootloader_bytes: u64,
     tx_payload: [u8; GSP_MAX_RPC_PAYLOAD],
     rx_payload: [u8; GSP_MAX_RPC_PAYLOAD],
+    // `gsp_abi=595` boot memory (`boot_gsp_rm_r595`). The `Option`s are set to `None` by
+    // `init_workspace_options`; the rest is valid zeroed.
+    r595_wpr: Option<DmaBuffer>,
+    r595_queue: Option<DmaBuffer>,
+    /// Fallback when the contiguous queue block cannot be allocated: one page each
+    /// (`GspMsgQueuesInit` accepts a non-contiguous `pQueueMemDesc`).
+    r595_queue_pages: [Option<DmaBuffer>; R595_QUEUE_PAGES],
+    r595_libos: Option<DmaBuffer>,
+    r595_rmargs: Option<DmaBuffer>,
+    r595_state_monitor: Option<DmaBuffer>,
+    /// The FB hub's sysmem flush page (`kmemsysInitFlushSysmemBuffer`), GB20x R595 only.
+    r595_flush: Option<DmaBuffer>,
+    r595_logs: [Option<DmaBuffer>; nv_rs_core::gpu::gsp_boot_args::MAX_LOG_REGIONS],
+    r595_libos_page: [u8; LIBOS_INIT_ARGS_BYTES],
+    r595_rmargs_page: [u8; LIBOS_INIT_ARGS_BYTES],
+    r595_elem: [u8; ELEMENT_BUF_BYTES],
+    r595_q: GspRpcQueue,
+    r595_addrs: R595BootDma,
+    // GB20x FSP chain-of-trust start (`gsp_boot_gb20x`).
+    r595_fmc_image: Option<DmaBuffer>,
+    r595_fmc_params: Option<DmaBuffer>,
+    /// `_kgspAllocNotifyOpSharedSurface`: one zeroed page GSP writes notify-op completions to.
+    r595_notify: Option<DmaBuffer>,
+    r595_fsp_pkt: [u8; nv_rs_core::gpu::gsp_fsp::FSP_PACKET_BYTES],
+    r595_cot: [u8; nv_rs_core::gpu::gsp_fsp::COT_PAYLOAD_BYTES],
+    r595_fmc_params_page: [u8; nv_rs_core::gpu::gsp_fsp::GSP_FMC_BOOT_PARAMS_BYTES],
+    // Init-RPC payloads (`GspSystemInfo`, packed registry).
+    r595_sysinfo: [u8; nv_rs_core::gpu::gsp_sysinfo_595::GSP_SYSTEM_INFO_595_BYTES],
+    r595_registry: [u8; R595_REGISTRY_BYTES],
+    r595_registry_len: usize,
+    /// `SET_GUEST_SYSTEM_INFO` payload scratch.
+    r595_guest_info: [u8; nv_rs_core::gpu::gsp_guest_info_595::SET_GUEST_SYSTEM_INFO_595_BYTES],
+    /// `GET_GSP_STATIC_INFO` result (valid when zeroed: integers, bools, byte arrays).
+    r595_static_info: nv_rs_core::gpu::gsp_static_info_595::GspStaticInfo595,
 }
+
+/// Pages of the shared queue block (`SharedQueueLayout::silicon_default`: page table,
+/// 256 KiB command queue, 256 KiB status queue).
+const R595_QUEUE_PAGES: usize = 129;
+
+/// Room for the stock registry table (`gsp_registry_595`, ~1.6 KiB).
+const R595_REGISTRY_BYTES: usize = 2048;
 
 struct HeapWorkspace(NonNull<GspWorkspace>);
 
@@ -247,7 +301,13 @@ impl HeapWorkspace {
     fn allocate() -> Result<Self, i32> {
         let raw = unsafe { nv_rs_clock_store_alloc(mem::size_of::<GspWorkspace>()) }
             .cast::<GspWorkspace>();
-        NonNull::new(raw).map(Self).ok_or(-12)
+        let ws = NonNull::new(raw).ok_or(-12)?;
+        // The allocator zero-fills, but an all-zero `Option<DmaBuffer>` is not `None` (the
+        // built object uses tag 2 for `None`). Write every `Option` before any reference
+        // to the workspace exists. Everything else in it is valid when zeroed (byte
+        // arrays, integers, `GspRpcQueue`, `R595BootDma`).
+        unsafe { init_workspace_options(ws.as_ptr()) };
+        Ok(Self(ws))
     }
 
     fn as_mut(&mut self) -> &mut GspWorkspace {
@@ -261,6 +321,37 @@ impl HeapWorkspace {
     }
 }
 
+/// # Safety
+/// `ws` must point to a freshly allocated, writable `GspWorkspace`.
+#[inline(never)]
+unsafe fn init_workspace_options(ws: *mut GspWorkspace) {
+    use core::ptr::addr_of_mut;
+    unsafe {
+        addr_of_mut!((*ws).radix3_dma).write(None);
+        for i in 0..GSP_RADIX3_MAX_CHUNKS {
+            addr_of_mut!((*ws).radix3_data[i]).write(None);
+        }
+        addr_of_mut!((*ws).signature_dma).write(None);
+        addr_of_mut!((*ws).crash_report_dma).write(None);
+        addr_of_mut!((*ws).bootloader_dma).write(None);
+        addr_of_mut!((*ws).r595_wpr).write(None);
+        addr_of_mut!((*ws).r595_queue).write(None);
+        for i in 0..R595_QUEUE_PAGES {
+            addr_of_mut!((*ws).r595_queue_pages[i]).write(None);
+        }
+        addr_of_mut!((*ws).r595_libos).write(None);
+        addr_of_mut!((*ws).r595_rmargs).write(None);
+        addr_of_mut!((*ws).r595_state_monitor).write(None);
+        addr_of_mut!((*ws).r595_flush).write(None);
+        for i in 0..nv_rs_core::gpu::gsp_boot_args::MAX_LOG_REGIONS {
+            addr_of_mut!((*ws).r595_logs[i]).write(None);
+        }
+        addr_of_mut!((*ws).r595_fmc_image).write(None);
+        addr_of_mut!((*ws).r595_fmc_params).write(None);
+        addr_of_mut!((*ws).r595_notify).write(None);
+    }
+}
+
 impl Drop for HeapWorkspace {
     fn drop(&mut self) {
         let _ = unsafe { nv_rs_clock_store_free(self.0.as_ptr().cast()) };
@@ -270,6 +361,9 @@ impl Drop for HeapWorkspace {
 struct DmaBuffer {
     backing: Backing,
     mapping: DeviceMapping,
+    /// Set once `unmap` succeeded, so a buffer handed back after a failed free retries
+    /// only the free (the C adapter rejects a second unmap; Codex K5).
+    unmapped: bool,
 }
 
 impl DmaBuffer {
@@ -282,12 +376,43 @@ impl DmaBuffer {
                 return Err(e.0);
             }
         };
-        Ok(Self { backing, mapping })
+        Ok(Self {
+            backing,
+            mapping,
+            unmapped: false,
+        })
     }
 
     fn release(self, dma: &mut LinuxDma) {
-        let _ = dma.unmap(&self.backing, &self.mapping);
-        let _ = dma.release(&self.backing);
+        let _ = self.try_release(dma);
+    }
+
+    /// Unmaps and frees; on failure hands the buffer back so its owner keeps it (and the
+    /// DMA context it belongs to) instead of losing the descriptor.
+    fn try_release(mut self, dma: &mut LinuxDma) -> Result<(), Self> {
+        if !self.unmapped {
+            if dma.unmap(&self.backing, &self.mapping).is_err() {
+                return Err(self);
+            }
+            self.unmapped = true;
+        }
+        dma.release(&self.backing).map_err(|_| self)
+    }
+}
+
+/// Releases the buffer in `slot`, if any. A buffer that fails to release goes back into
+/// `slot`; returns whether the slot ended up empty.
+#[inline(never)]
+fn release_slot(slot: &mut Option<DmaBuffer>, dma: &mut LinuxDma) -> bool {
+    match slot.take() {
+        None => true,
+        Some(b) => match b.try_release(dma) {
+            Ok(()) => true,
+            Err(b) => {
+                *slot = Some(b);
+                false
+            }
+        },
     }
 }
 
@@ -315,9 +440,13 @@ fn prepare_boot_payload_dma(
     // always gets one from `kgspGetGspRmBootUcodeStorage_HAL`, and without it the RISC-V
     // core would execute whatever happens to be at the address we hand it, so a family with
     // no bundled image is refused here instead of booting with the command queue as ucode.
-    let Some(ucode) = nv_rs_core::gpu::gsp_ucode::bootloader_for(
-        nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::from_boot_id(&boot_id),
-    ) else {
+    let fw_family = nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::from_boot_id(&boot_id);
+    let ucode = if gsp_abi() == GspAbiVersion::R595 {
+        nv_rs_core::gpu::gsp_ucode::r595_bootloader_for(fw_family)
+    } else {
+        nv_rs_core::gpu::gsp_ucode::bootloader_for(fw_family)
+    };
+    let Some(ucode) = ucode else {
         return Err(-95);
     };
     let sizes = gsp_transport::boot_payload_sizes(fw_bytes, boot_id, false, gsp_abi())
@@ -710,6 +839,10 @@ impl SequencerHost for GspPciHost<'_> {
     fn core_op(&mut self, _op: u32) -> Result<(), NvStatus> {
         Ok(())
     }
+    /// Wall-clock deadlines for the live-session waits, as for the boot host.
+    fn now_us(&mut self) -> Option<u64> {
+        Some(crate::clock::LinuxClock.monotonic_ns() / 1000)
+    }
 }
 
 /// Pure, transport-agnostic GSP-RM RPC client engine operating on any `SequencerHost`
@@ -722,9 +855,34 @@ impl SequencerHost for GspPciHost<'_> {
 pub struct GspRpcEngine {
     pub indices: RingIndices,
     pub max_poll_iters: u32,
+    /// R595 transport of a live session (null workspace for the R580/R620 page rings).
+    r595: R595Link,
     pub sequencer_cmds_executed: u32,
     pub nocat_records_seen: u32,
     pub last_nocat: Option<GspPostNocatRecord>,
+}
+
+/// What an R595 live session's engine needs to reach its `msgq` transport. The pointers
+/// address the session's own heap workspace (only its `r595_*` queue fields, disjoint from
+/// the R580 buffers the forwarding code borrows) and the session's DMA context.
+#[derive(Clone, Copy)]
+struct R595Link {
+    ws: *mut GspWorkspace,
+    dma: *mut LinuxDma,
+    rpc: nv_rs_core::gpu::gsp_boot_r595::R595Rpc,
+    clock_boost: bool,
+}
+
+impl R595Link {
+    const NONE: Self = Self {
+        ws: ptr::null_mut(),
+        dma: ptr::null_mut(),
+        rpc: nv_rs_core::gpu::gsp_boot_r595::R595Rpc {
+            sequence: 0,
+            fatal: false,
+        },
+        clock_boost: false,
+    };
 }
 
 impl GspRpcEngine {
@@ -732,6 +890,7 @@ impl GspRpcEngine {
         Self {
             indices,
             max_poll_iters,
+            r595: R595Link::NONE,
             sequencer_cmds_executed: 0,
             nocat_records_seen: 0,
             last_nocat: None,
@@ -768,6 +927,55 @@ impl GspRpcEngine {
         )
     }
 
+    /// `_issueRpcAndWaitLarge(bBidirectional)` over the live session's `msgq`. A reply with
+    /// a failing RPC result or a transport failure is an `Err`, as the R580 callers treat
+    /// both alike (`unwrap_or_else(|e| e)`).
+    #[inline(never)]
+    fn rpc_call_r595<H: SequencerHost>(
+        &mut self,
+        host: &mut H,
+        function: u32,
+        tx_payload: &[u8],
+        rx_out: &mut [u8],
+        expected_rx_len: usize,
+    ) -> Result<(NvStatus, usize), NvStatus> {
+        let link = &mut self.r595;
+        if link.ws.is_null() || link.dma.is_null() {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        // SAFETY: both pointers belong to the live session that owns this engine; only the
+        // workspace's `r595_*` fields are touched here, which no caller borrows.
+        let (ws, dma) = unsafe { (link.ws, &mut *link.dma) };
+        let cap = expected_rx_len.min(rx_out.len());
+        let (q, elem, queue, pages) = unsafe {
+            (
+                &mut (*ws).r595_q,
+                &mut (*ws).r595_elem,
+                (*ws).r595_queue.as_ref(),
+                &(*ws).r595_queue_pages,
+            )
+        };
+        let mut mem = DmaQueueMem {
+            dma,
+            buf: queue,
+            pages,
+            len: (R595_QUEUE_PAGES as usize) * 0x1000,
+        };
+        let n = nv_rs_core::gpu::gsp_boot_r595::issue_rpc_and_wait_large_r595(
+            host,
+            q,
+            &mut mem,
+            elem,
+            &mut link.rpc,
+            function,
+            tx_payload,
+            &mut rx_out[..cap],
+            nv_rs_core::gpu::gsp_boot_r595::R595Polls::SILICON.send,
+            nv_rs_core::gpu::gsp_boot_r595::R595UnloadPolls::SILICON.reply,
+        )?;
+        Ok((NvStatus::OK, n))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn rpc_call_with_abi<H: SequencerHost>(
         &mut self,
@@ -781,6 +989,11 @@ impl GspRpcEngine {
         expected_rx_len: usize,
         abi: GspAbiVersion,
     ) -> Result<(NvStatus, usize), NvStatus> {
+        // R595 talks over `msgq` shared memory (`gsp_boot_r595`), not this page ring.
+        if abi == GspAbiVersion::R595 {
+            let _ = (cmdq, msgq, scratch);
+            return self.rpc_call_r595(host, function, tx_payload, rx_out, expected_rx_len);
+        }
         let (start_seq, _packets) = match abi {
             GspAbiVersion::R620 => gsp_transport::send_rpc_fragmented_620(
                 host,
@@ -793,7 +1006,7 @@ impl GspRpcEngine {
                 0,
                 MSG_PAGE_BYTES - MSG_ELEM_HDR_620_NO_ENC,
             )?,
-            GspAbiVersion::R580 => gsp_transport::send_rpc_fragmented(
+            GspAbiVersion::R580 | GspAbiVersion::R595 => gsp_transport::send_rpc_fragmented(
                 host,
                 &mut self.indices,
                 PRIMARY_QUEUE_ID,
@@ -810,7 +1023,7 @@ impl GspRpcEngine {
         let polls = self.max_poll_iters.max(1);
         let pstart = match abi {
             GspAbiVersion::R620 => MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES,
-            GspAbiVersion::R580 => MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES,
+            GspAbiVersion::R580 | GspAbiVersion::R595 => MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES,
         };
         for _ in 0..polls {
             let received = match abi {
@@ -822,7 +1035,7 @@ impl GspRpcEngine {
                     scratch,
                 )?
                 .map(|(_, rpc, plen)| (rpc, plen)),
-                GspAbiVersion::R580 => gsp_transport::recv_rpc(
+                GspAbiVersion::R580 | GspAbiVersion::R595 => gsp_transport::recv_rpc(
                     host,
                     &mut self.indices,
                     PRIMARY_QUEUE_ID,
@@ -1181,8 +1394,86 @@ impl LiveGspSession {
         }
     }
 
+    /// R595 live session: `kgspUnloadRm` over `msgq` (no RPC once fatal), FSP clock-boost
+    /// disable, then release on a valid halt or park otherwise (bus mastering cleared,
+    /// recovery latched), exactly as the boot path decides.
+    #[inline(never)]
+    fn teardown_r595(&mut self) {
+        let link = self.engine.r595;
+        let ws = self.workspace;
+        let Some(mut dma) = self.dma.take() else {
+            return;
+        };
+        let mut host = GspPciHost {
+            pci: self.pci,
+            reg_save_area: [0; 8],
+            queue: None,
+        };
+        let mut rpc = link.rpc;
+        let unloaded = {
+            let (q, elem, queue, pages) = unsafe {
+                (
+                    &mut (*ws).r595_q,
+                    &mut (*ws).r595_elem,
+                    (*ws).r595_queue.as_ref(),
+                    &(*ws).r595_queue_pages,
+                )
+            };
+            let mut mem = DmaQueueMem {
+                dma: &mut dma,
+                buf: queue,
+                pages,
+                len: (R595_QUEUE_PAGES as usize) * 0x1000,
+            };
+            nv_rs_core::gpu::gsp_boot_r595::unload_gsp_rm_r595(
+                &mut host,
+                q,
+                &mut mem,
+                elem,
+                &mut rpc,
+                nv_rs_core::gpu::gsp_boot_r595::R595UnloadPolls::SILICON,
+            )
+        };
+        if link.clock_boost {
+            let _ = nv_rs_core::gpu::gsp_boot_gb20x::gb20x_disable_clock_boost(
+                &mut host,
+                unsafe { &mut (*ws).r595_fsp_pkt },
+                nv_rs_core::gpu::gsp_boot_gb20x::Gb20xPolls::SILICON.fsp,
+            );
+        }
+        if rpc.fatal {
+            r595_latch_recovery(self.gpu_id);
+        }
+        let note_val = match unloaded.status {
+            Ok(()) => 0,
+            Err(s) => 0x8000_0000 | s.0,
+        };
+        unsafe { nv_rs_bringup_note(self.pci, NOTE_GSP_UNLOAD, note_val) };
+        let decision =
+            nv_rs_core::gpu::gsp_boot_r595::r595_teardown(true, unloaded.halted, false);
+        let owned = HeapWorkspace(unsafe { NonNull::new_unchecked(ws) });
+        self.workspace = ptr::null_mut();
+        self.engine.r595 = R595Link::NONE;
+        if decision == nv_rs_core::gpu::gsp_boot_r595::R595Teardown::Release {
+            let _ = retire_r595(self.gpu_id, self.pci, owned, dma);
+        } else {
+            if unsafe { nv_rs_bus_master_off(self.pci) } != 0 {
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_GSP_UNLOAD, 0xdead_0004) };
+            }
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_GSP_UNLOAD, 0xdead_0001) };
+            park_r595(self.gpu_id, owned, dma, true);
+        }
+        self.active = false;
+        self.gpu_id = 0;
+        self.pci = ptr::null_mut();
+    }
+
     #[inline(never)]
     fn teardown(&mut self) {
+        if self.active && !self.engine.r595.ws.is_null() && !self.pci.is_null() {
+            self.teardown_r595();
+            return;
+        }
         if self.active && !self.pci.is_null() && !self.workspace.is_null() {
             let queue = match (
                 self.dma.as_mut(),
@@ -1393,6 +1684,123 @@ impl GspSessionPool {
 
 static mut GSP_SESSIONS: GspSessionPool = GspSessionPool::new();
 
+/// R595 boot memory that FSP / GSP-FMC may still address after a failed boot whose stop
+/// could not be confirmed. Clearing bus mastering only stops new requests; it does not
+/// prove earlier transactions drained, and the IOMMU mapping stays live. So the memory is
+/// never freed here: it stays owned (reachable) until a verified reset, and the GPU is
+/// latched "recovery required" so no later open re-enables mastering or boots again.
+struct ParkedR595 {
+    gpu_id: u32,
+    active: bool,
+    /// Why it is parked: `true` = the device may still address the memory (reset
+    /// required, latched in `R595_RECOVERY`); `false` = host cleanup failed after the
+    /// device was proven quiet (cleanup pending; Codex K6). Both block a new boot of
+    /// this GPU while the slot is held.
+    reset_required: bool,
+    workspace: *mut GspWorkspace,
+    dma: Option<LinuxDma>,
+}
+
+const MAX_PARKED_R595: usize = 4;
+static mut R595_PARKED: [ParkedR595; MAX_PARKED_R595] = [const {
+    ParkedR595 {
+        gpu_id: 0,
+        active: false,
+        reset_required: false,
+        workspace: ptr::null_mut(),
+        dma: None,
+    }
+}; MAX_PARKED_R595];
+
+/// GPUs that need a reset before another R595 boot (`gpu_id + 1`; 0 = free slot). Kept
+/// apart from the parking table so the latch survives even when no parking slot is left;
+/// an overflow refuses every R595 boot.
+static R595_RECOVERY: [core::sync::atomic::AtomicU32; 16] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 16];
+static R595_RECOVERY_OVERFLOW: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// One R595 boot at a time, claimed before the firmware request: serialises the latch
+/// check, the boot and `R595_PARKED` across GPUs and entry paths.
+static R595_BOOT_BUSY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+struct R595BootClaim;
+
+impl R595BootClaim {
+    fn take() -> Option<Self> {
+        use core::sync::atomic::Ordering;
+        R595_BOOT_BUSY
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for R595BootClaim {
+    fn drop(&mut self) {
+        R595_BOOT_BUSY.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Latches "reset required" for `gpu_id`.
+fn r595_latch_recovery(gpu_id: u32) {
+    use core::sync::atomic::Ordering;
+    let key = gpu_id.wrapping_add(1);
+    if R595_RECOVERY.iter().any(|s| s.load(Ordering::Acquire) == key) {
+        return;
+    }
+    for s in R595_RECOVERY.iter() {
+        if s.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            return;
+        }
+    }
+    R595_RECOVERY_OVERFLOW.store(true, Ordering::Release);
+}
+
+/// Whether `gpu_id` needs a reset before any new R595 boot.
+fn r595_recovery_required(gpu_id: u32) -> bool {
+    use core::sync::atomic::Ordering;
+    let key = gpu_id.wrapping_add(1);
+    R595_RECOVERY_OVERFLOW.load(Ordering::Acquire)
+        || R595_RECOVERY.iter().any(|s| s.load(Ordering::Acquire) == key)
+        || r595_cleanup_pending(gpu_id)
+}
+
+/// Whether `gpu_id` still has parked R595 memory (either reason). Callers hold the R595
+/// boot claim.
+fn r595_cleanup_pending(gpu_id: u32) -> bool {
+    unsafe { (*ptr::addr_of!(R595_PARKED)).iter().any(|p| p.active && p.gpu_id == gpu_id) }
+}
+
+/// Whether `park_r595` has a free slot. Callers hold the R595 boot claim.
+fn r595_park_slot_free() -> bool {
+    unsafe { (*ptr::addr_of!(R595_PARKED)).iter().any(|p| !p.active) }
+}
+
+/// Keeps `ws` and `dma` alive for `gpu_id`. With no free slot they are leaked on purpose
+/// (still never freed under a possibly live device).
+#[inline(never)]
+fn park_r595(gpu_id: u32, ws: HeapWorkspace, dma: LinuxDma, reset_required: bool) {
+    let parked = unsafe { &mut *ptr::addr_of_mut!(R595_PARKED) };
+    let slot = parked.iter_mut().find(|p| !p.active);
+    if reset_required || slot.is_none() {
+        // With no slot left nothing else would block a new boot of this GPU.
+        r595_latch_recovery(gpu_id);
+    }
+    match slot {
+        Some(slot) => {
+            slot.gpu_id = gpu_id;
+            slot.active = true;
+            slot.reset_required = reset_required;
+            slot.workspace = ws.into_raw();
+            slot.dma = Some(dma);
+        }
+        None => {
+            let _ = ws.into_raw();
+            mem::forget(dma);
+        }
+    }
+}
+
 /// Returns `true` if `gpu_id` (or any GPU when `gpu_id == 0`) has an active live GSP-RM RPC session.
 pub fn has_active_session(gpu_id: u32) -> bool {
     unsafe { (*ptr::addr_of!(GSP_SESSIONS)).has_active(gpu_id) }
@@ -1580,7 +1988,10 @@ pub fn forward_escape(
             wr_u32_le(top, 24, st.0);
             Some(st)
         }
-        // NV_ESC_RM_MAP_MEMORY_DMA (0x57, 0x40 bytes: hClient, hDevice, hDma, hMemory, offset, length, flags, dmaOffset, status)
+        // NV_ESC_RM_MAP_MEMORY_DMA (0x57): `NVOS46_PARAMETERS` (0x40 bytes) — hClient,
+        // hDevice, hDma, hMemory, offset 0x10, length 0x18, flags 0x20, flags2 0x24,
+        // kindOverride 0x28, dmaOffset 0x30, status 0x38. The wire form is
+        // `NVOS46_PARAMETERS_v2C_05` (no flags2; kindOverride 0x24, dmaOffset 0x28).
         0x57 if top.len() >= 0x40 => {
             let mut payload = MapMemoryDmaPayload {
                 client: rd_u32_le(top, 0x00),
@@ -1590,7 +2001,8 @@ pub fn forward_escape(
                 offset: rd_u64_le(top, 0x10),
                 length: rd_u64_le(top, 0x18),
                 flags: rd_u32_le(top, 0x20),
-                dma_offset: rd_u64_le(top, 0x28),
+                kind_override: rd_u32_le(top, 0x28),
+                dma_offset: rd_u64_le(top, 0x30),
             };
             let st = session
                 .engine
@@ -1605,7 +2017,7 @@ pub fn forward_escape(
                 )
                 .unwrap_or_else(|e| e);
             if st == NvStatus::OK {
-                wr_u64_le(top, 0x28, payload.dma_offset);
+                wr_u64_le(top, 0x30, payload.dma_offset);
             }
             wr_u32_le(top, 0x38, st.0);
             Some(st)
@@ -1631,6 +2043,1181 @@ pub const fn is_gsp_rm_arch(boot_id: &BootId) -> bool {
         Some(family) => family.uses_gsp_rm(),
         None => false,
     }
+}
+
+/// The R595 shared queue block, reached word by word (`read/write_shared_word`) and entry
+/// by entry (`read/write_backing`): GSP writes other parts of the same coherent block
+/// concurrently, so it is never copied wholesale.
+struct DmaQueueMem<'a> {
+    dma: &'a mut LinuxDma,
+    /// The contiguous block, or `None` when the block is `pages`.
+    buf: Option<&'a DmaBuffer>,
+    pages: &'a [Option<DmaBuffer>],
+    len: usize,
+}
+
+impl DmaQueueMem<'_> {
+    /// The buffer holding byte `off` and the offset inside it.
+    fn at(&self, off: usize) -> Option<(&DmaBuffer, usize)> {
+        match self.buf {
+            Some(b) => Some((b, off)),
+            None => Some((self.pages.get(off / 0x1000)?.as_ref()?, off % 0x1000)),
+        }
+    }
+    /// Bytes from `off` to the end of its buffer.
+    fn run(&self, off: usize) -> usize {
+        match self.buf {
+            Some(_) => self.len - off,
+            None => 0x1000 - off % 0x1000,
+        }
+    }
+}
+
+impl QueueMem for DmaQueueMem<'_> {
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn rd32(&mut self, off: usize) -> Option<u32> {
+        if off + 4 > self.len || off % 4 != 0 {
+            return None;
+        }
+        let (b, o) = self.at(off)?;
+        let (backing, mapping) = (b.backing, b.mapping);
+        unsafe { self.dma.read_shared_word(&backing, &mapping, o as u64) }.ok()
+    }
+    fn wr32(&mut self, off: usize, v: u32) -> Option<()> {
+        if off + 4 > self.len || off % 4 != 0 {
+            return None;
+        }
+        let (b, o) = self.at(off)?;
+        let (backing, mapping) = (b.backing, b.mapping);
+        unsafe { self.dma.write_shared_word(&backing, &mapping, o as u64, v) }.ok()
+    }
+    fn read(&mut self, off: usize, dst: &mut [u8]) -> Option<()> {
+        if off + dst.len() > self.len {
+            return None;
+        }
+        let mut done = 0;
+        while done < dst.len() {
+            let n = self.run(off + done).min(dst.len() - done);
+            let (b, o) = self.at(off + done)?;
+            let backing = b.backing;
+            unsafe { self.dma.read_backing(&backing, o as u64, &mut dst[done..done + n]) }.ok()?;
+            done += n;
+        }
+        Some(())
+    }
+    fn write(&mut self, off: usize, src: &[u8]) -> Option<()> {
+        if off + src.len() > self.len {
+            return None;
+        }
+        let mut done = 0;
+        while done < src.len() {
+            let n = self.run(off + done).min(src.len() - done);
+            let (b, o) = self.at(off + done)?;
+            let backing = b.backing;
+            unsafe { self.dma.write_backing(&backing, o as u64, &src[done..done + n]) }.ok()?;
+            done += n;
+        }
+        Some(())
+    }
+    fn fence(&mut self) {
+        match self.buf {
+            Some(b) => {
+                let _ = self.dma.flush_backing(&b.backing);
+            }
+            // Every page: non-coherent ARM64 needs each one cleaned.
+            None => {
+                for b in self.pages.iter().flatten() {
+                    let _ = self.dma.flush_backing(&b.backing);
+                }
+            }
+        }
+    }
+}
+
+/// Register host for the R595 boot: no ring-copy hooks, the queues live in shared memory.
+struct R595Host<'a> {
+    regs: &'a mut LockedGpuRegisters,
+    reg_save_area: [u32; 8],
+}
+
+impl RegisterIo for R595Host<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.regs.read32(offset)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.regs.write32(offset, value)
+    }
+}
+
+impl SequencerHost for R595Host<'_> {
+    fn delay_us(&mut self, us: u32) {
+        unsafe { nv_rs_os_busy_us(us) };
+    }
+    fn store_reg(&mut self, index: u32, value: u32) -> Result<(), NvStatus> {
+        let slot = self
+            .reg_save_area
+            .get_mut(index as usize)
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        *slot = value;
+        Ok(())
+    }
+    fn core_op(&mut self, _op: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    fn now_us(&mut self) -> Option<u64> {
+        Some(crate::clock::LinuxClock.monotonic_ns() / 1000)
+    }
+}
+
+/// Releases every buffer the R595 boot allocated, payloads included. Returns `false` if
+/// any buffer failed to release; those stay in their workspace slots (Codex J13), so the
+/// caller must keep the workspace and its DMA context (`retire_r595`).
+#[inline(never)]
+fn release_r595(ws: &mut GspWorkspace, dma: &mut LinuxDma) -> bool {
+    // One at a time: gathering the `Option<DmaBuffer>`s in an array costs a 1.2 KiB frame
+    // and a `memcpy`.
+    let mut ok = release_slot(&mut ws.r595_queue, dma);
+    for slot in ws.r595_queue_pages.iter_mut() {
+        ok &= release_slot(slot, dma);
+    }
+    ok &= release_slot(&mut ws.r595_libos, dma);
+    ok &= release_slot(&mut ws.r595_rmargs, dma);
+    ok &= release_slot(&mut ws.r595_state_monitor, dma);
+    ok &= release_slot(&mut ws.r595_flush, dma);
+    ok &= release_slot(&mut ws.r595_wpr, dma);
+    ok &= release_slot(&mut ws.r595_fmc_image, dma);
+    ok &= release_slot(&mut ws.r595_fmc_params, dma);
+    ok &= release_slot(&mut ws.r595_notify, dma);
+    ok &= release_slot(&mut ws.bootloader_dma, dma);
+    ok &= release_slot(&mut ws.crash_report_dma, dma);
+    ok &= release_slot(&mut ws.signature_dma, dma);
+    ok &= release_slot(&mut ws.radix3_dma, dma);
+    for slot in ws.r595_logs.iter_mut() {
+        ok &= release_slot(slot, dma);
+    }
+    for slot in ws.radix3_data.iter_mut() {
+        ok &= release_slot(slot, dma);
+    }
+    ok
+}
+
+/// Frees an R595 boot's memory once nothing on the device can address it (COT never sent,
+/// or GSP confirmed halted). Any buffer that fails to release, or a DMA context that fails
+/// to close, keeps the whole workspace and context owned in the parking table (as "cleanup
+/// pending", which blocks a new boot of this GPU) instead of dropping descriptors or
+/// leaking an open context unowned. Returns whether everything was freed.
+#[inline(never)]
+fn retire_r595(gpu_id: u32, pci: *mut c_void, mut ws: HeapWorkspace, mut dma: LinuxDma) -> bool {
+    if release_r595(ws.as_mut(), &mut dma) && dma.close_in_place().is_ok() {
+        drop(ws);
+        return true;
+    }
+    unsafe { nv_rs_bringup_note(pci, NOTE_GSP_UNLOAD, 0xdead_0003) };
+    park_r595(gpu_id, ws, dma, false);
+    false
+}
+
+/// Allocates and fills the R595 boot memory (steps 1–2 of `gsp_boot_r595`): queue block,
+/// LibOS init arguments, `RMARGS`, log buffers. Leaves the CPU queue state in
+/// `ws.r595_q` and the bus addresses in `ws.r595_addrs`.
+#[inline(never)]
+fn prepare_r595_dma(
+    ws: &mut GspWorkspace,
+    dma: &mut LinuxDma,
+    fw_family: GspFirmwareChipFamily,
+    layout: &SharedQueueLayout,
+) -> Result<(), i32> {
+    let v = LibosVersion::for_family(fw_family).ok_or(-95)?;
+    ws.r595_wpr = Some(DmaBuffer::allocate(dma, GSP_WPR_META_DMA_BYTES)?);
+    if layout.total_bytes() != (R595_QUEUE_PAGES as u64) * 0x1000 {
+        return Err(-22);
+    }
+    // Contiguous first; under DMA32 pressure fall back to single pages, as stock does.
+    match DmaBuffer::allocate(dma, layout.total_bytes()) {
+        Ok(b) => ws.r595_queue = Some(b),
+        Err(_) => {
+            for i in 0..R595_QUEUE_PAGES {
+                ws.r595_queue_pages[i] = Some(DmaBuffer::allocate(dma, 0x1000)?);
+            }
+        }
+    }
+    ws.r595_libos = Some(DmaBuffer::allocate(dma, LIBOS_INIT_ARGS_BYTES as u64)?);
+    ws.r595_rmargs = Some(DmaBuffer::allocate(
+        dma,
+        nv_rs_core::gpu::gsp_boot_args::RMARGS_BYTES,
+    )?);
+    ws.r595_addrs.logs = [0; nv_rs_core::gpu::gsp_boot_args::MAX_LOG_REGIONS];
+    for (i, r) in log_regions(v).enumerate() {
+        // Owned by the workspace before anything can fail, so `release_r595` finds it.
+        ws.r595_logs[i] = Some(DmaBuffer::allocate(dma, r.size)?);
+        let Some(b) = ws.r595_logs[i].as_ref() else {
+            return Err(-12);
+        };
+        // `_setupLogBufferBaremetal`: word 1 holds the buffer's own bus address.
+        let mut head = [0u8; 16];
+        head[8..16].copy_from_slice(&b.mapping.address.to_le_bytes());
+        unsafe { dma.write_backing(&b.backing, 0, &head) }.map_err(|e| e.0)?;
+        ws.r595_addrs.logs[i] = b.mapping.address;
+    }
+    // `kgspAllocRmStateMonitorBuffer`: one 4 KiB page, described in RMARGS. Stock only
+    // logs an allocation failure and boots with (0, 0) in RMARGS; so does this.
+    ws.r595_state_monitor = DmaBuffer::allocate(dma, 0x1000).ok();
+    // `kmemsysInitFlushSysmemBuffer_GA100`: one page, RM_PAGE_SIZE, uncached sysmem; unlike
+    // the state monitor, stock fails the attach without it, and so does this.
+    ws.r595_flush = Some(DmaBuffer::allocate(dma, 0x1000)?);
+    ws.r595_addrs.state_monitor = ws
+        .r595_state_monitor
+        .as_ref()
+        .map_or(0, |b| b.mapping.address);
+    let (Some(libos), Some(rmargs)) = (ws.r595_libos.as_ref(), ws.r595_rmargs.as_ref()) else {
+        return Err(-12);
+    };
+    let queue = ws.r595_queue.as_ref();
+    let page0 = match queue {
+        Some(q) => q.mapping.address,
+        None => ws.r595_queue_pages[0].as_ref().ok_or(-12)?.mapping.address,
+    };
+    ws.r595_addrs.queue_block = page0;
+    ws.r595_addrs.libos_args = libos.mapping.address;
+    ws.r595_addrs.rmargs = rmargs.mapping.address;
+    {
+        let pages = &ws.r595_queue_pages;
+        let page_pa = |i: u64| match queue {
+            Some(q) => q.mapping.address + i * 0x1000,
+            None => pages
+                .get(i as usize)
+                .and_then(|p| p.as_ref())
+                .map_or(0, |p| p.mapping.address),
+        };
+        let mut mem = DmaQueueMem {
+            dma,
+            buf: queue,
+            pages,
+            len: layout.total_bytes() as usize,
+        };
+        nv_rs_core::gpu::gsp_boot_r595::prepare_r595_boot_memory_paged(
+            fw_family,
+            layout,
+            &ws.r595_addrs,
+            0,
+            &mut mem,
+            &mut ws.r595_libos_page,
+            &mut ws.r595_rmargs_page,
+            &mut ws.r595_q,
+            &page_pa,
+        )
+        .map_err(status_errno)?;
+        mem.fence();
+    }
+    unsafe {
+        dma.write_backing(&libos.backing, 0, &ws.r595_libos_page)
+            .map_err(|e| e.0)?;
+        dma.write_backing(&rmargs.backing, 0, &ws.r595_rmargs_page)
+            .map_err(|e| e.0)?;
+    }
+    Ok(())
+}
+
+/// The GB20x FSP chain-of-trust start (`gsp_boot_gb20x`) is wired end to end but stays
+/// off until a hardware bring-up session (VFIO guest, explicit approval) turns it on.
+/// Booter Load (TU10x–AD10x) and GH100/GB10x are not implemented for R595.
+const R595_GB20X_FSP_BOOT_ENABLED: bool = false;
+
+/// R595 live session (level >= 9) is held back (Codex round 10): the forwarding layer it
+/// plugs into needs a common session lock, a guarded session reference, the runtime-worker
+/// success path, last-close/PCI-removal teardown, and the stock CONTROL/ALLOC contracts
+/// first. Until then level >= 9 boots, unloads and returns `-EOPNOTSUPP` as before.
+const R595_LIVE_SESSION_ENABLED: bool = false;
+
+/// The gate's value as a string in the built module, so the trial tooling can check the
+/// binary itself (`strings nvidia_rs.ko | grep NV_RS_R595_GB20X_GATE=`), not the source.
+#[used]
+static R595_GATE_MARKER: [u8; 24] = if R595_GB20X_FSP_BOOT_ENABLED {
+    *b"NV_RS_R595_GB20X_GATE=1\0"
+} else {
+    *b"NV_RS_R595_GB20X_GATE=0\0"
+};
+
+/// Whether a real R595 bootstrap exists for `fw_family`. Until then the R595 path
+/// allocates nothing and writes no register.
+fn r595_bootstrap_available(fw_family: GspFirmwareChipFamily) -> bool {
+    R595_GB20X_FSP_BOOT_ENABLED && fw_family == GspFirmwareChipFamily::Gb20x
+}
+
+/// `struct nv_rs_host_pci_info` (`pci_adapter.c`).
+#[repr(C)]
+#[derive(Default)]
+struct HostPciInfoFfi {
+    bar0: u64,
+    bar1: u64,
+    bar2: u64,
+    max_user_va: u64,
+    page_size: u64,
+    domain: u32,
+    link_cap: u32,
+    device_caps2: u32,
+    vendor: u16,
+    device: u16,
+    subsystem_vendor: u16,
+    subsystem_device: u16,
+    bus: u8,
+    slot: u8,
+    revision: u8,
+    bar0_is_64bit: u8,
+    flr_supported: u8,
+    is_primary: u8,
+    kvm_guest: u8,
+    pad: u8,
+}
+
+extern "C" {
+    fn nv_rs_pci_host_info(pci: *mut core::ffi::c_void, out: *mut HostPciInfoFfi) -> i32;
+    fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enabled: bool) -> i32;
+    fn nv_rs_pci_wait_no_pending(pci: *mut core::ffi::c_void, timeout_us: u32) -> i32;
+}
+
+/// Containment only: stops new requests from the function.
+unsafe fn nv_rs_bus_master_off(pci: *mut core::ffi::c_void) -> i32 {
+    unsafe { nv_rs_pci_bus_master(pci, false) }
+}
+
+/// Builds the two init-RPC payloads into the workspace: `GspSystemInfo` from the PCI
+/// function (`_kgspPrepareSystemInfo`) and the stock registry table
+/// (`_kgspPrepareRegistry`, `nv-reg.h` defaults).
+#[inline(never)]
+fn prepare_r595_payloads(
+    ws: &mut GspWorkspace,
+    dma: &mut LinuxDma,
+    pci: *mut core::ffi::c_void,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::{gsp_registry_595, gsp_sysinfo_595};
+    // Allocated (zeroed) by the DMA adapter; owned by the workspace until release_r595.
+    ws.r595_notify = Some(DmaBuffer::allocate(dma, 0x1000)?);
+    let notify = ws.r595_notify.as_ref().ok_or(-12)?.mapping.address;
+    let mut f = HostPciInfoFfi::default();
+    let rc = unsafe { nv_rs_pci_host_info(pci, &mut f) };
+    if rc != 0 {
+        return Err(rc);
+    }
+    let h = gsp_sysinfo_595::HostPciInfo {
+        bar0: f.bar0,
+        bar1: f.bar1,
+        bar2: f.bar2,
+        bar0_is_64bit: f.bar0_is_64bit != 0,
+        domain: f.domain,
+        bus: f.bus,
+        slot: f.slot,
+        vendor_id: f.vendor,
+        device_id: f.device,
+        subsystem_vendor_id: f.subsystem_vendor,
+        subsystem_id: f.subsystem_device,
+        revision_id: f.revision,
+        link_cap: f.link_cap,
+        device_caps2: f.device_caps2,
+        flr_supported: f.flr_supported != 0,
+        is_primary: f.is_primary != 0,
+        kvm_passthrough_guest: f.kvm_guest != 0,
+        max_user_va: f.max_user_va,
+        host_page_size: f.page_size,
+        preserve_video_memory_allocations: false,
+    };
+    let mut info = gsp_sysinfo_595::GspSystemInfo595::for_host(&h);
+    info.notify_op_shared_surface_phys_addr = notify;
+    info.encode(&mut ws.r595_sysinfo).ok_or(-22)?;
+    ws.r595_registry_len = gsp_registry_595::encode_stock_registry_595(
+        &gsp_registry_595::NV_PARMS_595_DEFAULTS,
+        &mut ws.r595_registry,
+    )
+    .ok_or(-22)?;
+    Ok(())
+}
+
+/// Logs a failed GB20x FSP start: stage, status, then the captured registers. A failure
+/// after the secure-boot stage leaves the GPU needing a function-level reset.
+#[inline(never)]
+fn note_gb20x_diag(pci: *mut core::ffi::c_void, d: &nv_rs_core::gpu::gsp_boot_gb20x::Gb20xDiag) {
+    let fields = [
+        d.stage as u32,
+        d.status,
+        d.fsp_boot_scratch,
+        d.fmc_error,
+        d.mailbox0,
+        d.mailbox1,
+        d.hwcfg2,
+        d.riscv_cpuctl,
+    ];
+    for (i, v) in fields.iter().enumerate() {
+        unsafe { nv_rs_bringup_note(pci, NOTE_GB20X_DIAG + i as u32, *v) };
+    }
+}
+
+/// Bring-up notes `0x47530030..` for a failed R595 boot step, in
+/// `r595_failure_snapshot` order.
+const NOTE_R595_FAILURE: u32 = 0x4753_0030;
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn note_r595_failure(
+    pci: *mut core::ffi::c_void,
+    host: &mut R595Host<'_>,
+    step: nv_rs_core::gpu::gsp_boot_r595::R595Step,
+    status: NvStatus,
+    elem: &[u8; nv_rs_core::gpu::gsp_msgq::ELEMENT_BUF_BYTES],
+    q: &GspRpcQueue,
+    fsp_pkt: &[u8; nv_rs_core::gpu::gsp_fsp::FSP_PACKET_BYTES],
+    gsp_regs_accessible: bool,
+) {
+    // Everything that needs no MMIO first (Codex rounds 16/17): step and status, what FSP
+    // last answered, and the boot-event evidence. A register read that wedges below must
+    // not cost the primary diagnosis.
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_R595_FAILURE, step as u32);
+        nv_rs_bringup_note(pci, NOTE_R595_FAILURE + 1, status.0);
+    }
+    // NVDM type, taskId, commandNvdmType, errorCode (after the snapshot words).
+    let fsp = nv_rs_core::gpu::gsp_fsp::last_response_fields(fsp_pkt);
+    let base = NOTE_R595_FAILURE + nv_rs_core::gpu::gsp_boot_r595::R595_SNAPSHOT_WORDS as u32;
+    for (i, v) in fsp.iter().enumerate() {
+        unsafe { nv_rs_bringup_note(pci, base + i as u32, *v) };
+    }
+    // `gsp_boot_r595::diag`: host-service requests, the first OS_ERROR_LOG with its text,
+    // the first HS-binary request's parameters, at notes 0x47530050..77.
+    for (i, v) in q.rpc_diag.iter().enumerate() {
+        unsafe { nv_rs_bringup_note(pci, NOTE_R595_BOOT_EVENTS + i as u32, *v) };
+    }
+    // Registers last; GSP falcon registers only once FSP released the target mask.
+    let words = nv_rs_core::gpu::gsp_boot_r595::r595_failure_snapshot(
+        host,
+        step,
+        status,
+        elem,
+        q,
+        gsp_regs_accessible,
+    );
+    for (i, v) in words.iter().enumerate().skip(2) {
+        unsafe { nv_rs_bringup_note(pci, NOTE_R595_FAILURE + i as u32, *v) };
+    }
+}
+
+const NOTE_R595_BOOT_EVENTS: u32 = 0x4753_0050;
+
+/// Largest prefix of one buffer dumped on an R595 failure (LibOS log rings, status queue).
+const R595_DUMP_MAX: usize = 0x2000;
+/// Status-queue prefix dumped on an R595 failure: its header page and the records after it.
+const R595_STATQ_DUMP: usize = 0x1_0000;
+
+/// Prints `bytes` as `NVDUMP <tag> <offset> <hex>` lines, skipping all-zero lines (the
+/// decoder treats missing lines as zero).
+fn dump_r595_bytes(pci: *mut c_void, tag: &[u8], base: usize, bytes: &[u8]) {
+    for (i, line) in bytes.chunks(32).enumerate() {
+        if line.iter().all(|&b| b == 0) {
+            continue;
+        }
+        // No memcpy/memset in the module (GOT audit): a byte loop over a zeroed line.
+        let mut l = [0u8; 32];
+        let mut j = 0usize;
+        while j < 32 {
+            l[j] = core::hint::black_box(if j < line.len() { line[j] } else { 0 });
+            j += 1;
+        }
+        unsafe { nv_rs_bringup_dump(pci, tag.as_ptr(), tag.len() as u32, (base + 32 * i) as u32, l.as_ptr()) };
+    }
+}
+
+/// Paired-capture evidence for an R595 boot that GSP-RM answered (Codex r27 R6, attempt-3
+/// analysis): what GSP-RM read from memory (RMARGS, the LibOS init args, the FMC boot
+/// params), the used part of its LibOS log rings, and the start of the status queue (the
+/// `UCODE_LIBOS_PRINT` payloads). Read-only; nothing here touches GPU registers.
+#[inline(never)]
+fn dump_r595_failure_memory(
+    pci: *mut c_void,
+    mem: &mut DmaQueueMem<'_>,
+    logs: &[Option<DmaBuffer>],
+    log_tags: &[&[u8]],
+    rmargs: &[u8],
+    libos: &[u8],
+    fmc_params: &[u8],
+    statq_offset: usize,
+) {
+    dump_r595_bytes(pci, b"rmargs", 0, rmargs);
+    dump_r595_bytes(pci, b"libos", 0, &libos[..libos.len().min(0x400)]);
+    dump_r595_bytes(pci, b"fmcparams", 0, fmc_params);
+    let mut line = [0u8; 32];
+    for (b, tag) in logs.iter().zip(log_tags.iter()) {
+        let Some(b) = b.as_ref() else { continue };
+        let cap = b.backing.bytes as usize;
+        // LIBOS_LOG ring: qword 0 is the monotonic `put` (qwords written after the header).
+        let mut put = [0u8; 8];
+        let ok = unsafe { mem.dma.read_backing(&b.backing, 0, &mut put) }.is_ok();
+        let put = u64::from_le_bytes(put);
+        // GSP-RM's init rings are dumped whole once they wrapped (stock's decoder walks
+        // back from `put` modulo the capacity); the others, and unwrapped rings, up to `put`.
+        let whole = *tag == b"LOGINIT" || *tag == b"LOGRM";
+        let wanted = (put.saturating_add(2) * 8) as usize;
+        let limit = if whole { cap } else { R595_DUMP_MAX.min(cap) };
+        let used = if ok { wanted.min(limit) } else { 0 };
+        // Meta line at the reserved offset 0xfffff: put, capacity, bytes dumped, read status
+        // (1 = put readable).
+        let mut meta = [0u8; 32];
+        wr_u64_le(&mut meta, 0, put);
+        wr_u64_le(&mut meta, 8, cap as u64);
+        wr_u64_le(&mut meta, 16, used as u64);
+        wr_u64_le(&mut meta, 24, ok as u64);
+        unsafe { nv_rs_bringup_dump(pci, tag.as_ptr(), tag.len() as u32, 0xfffff, meta.as_ptr()) };
+        let mut off = 0usize;
+        while off < used {
+            if unsafe { mem.dma.read_backing(&b.backing, off as u64, &mut line) }.is_err() {
+                // A failed read must not look like zeros.
+                let mut bad = [0xeeu8; 32];
+                wr_u64_le(&mut bad, 0, off as u64);
+                unsafe { nv_rs_bringup_dump(pci, tag.as_ptr(), tag.len() as u32, 0xffffe, bad.as_ptr()) };
+                break;
+            }
+            dump_r595_bytes(pci, tag, off, &line);
+            off += 32;
+        }
+    }
+    // Header page plus the records GSP-RM sent (attempts 2/3: six, each at least 4 KiB).
+    let mut off = 0usize;
+    while off < R595_STATQ_DUMP {
+        if mem.read(statq_offset + off, &mut line).is_none() {
+            // A missing tail must not look like zeros: mark the first unread offset.
+            let mut bad = [0xeeu8; 32];
+            wr_u64_le(&mut bad, 0, off as u64);
+            unsafe { nv_rs_bringup_dump(pci, b"statq".as_ptr(), 5, 0xffffe, bad.as_ptr()) };
+            break;
+        }
+        dump_r595_bytes(pci, b"statq", off, &line);
+        off += 32;
+    }
+}
+
+/// FSP start memory (`kgspPrepareForBootstrap_GH100`): the GSP-FMC image (mapped and
+/// zeroed at `align_up(size, 4 KiB)` like stock, then copied) and the `GSP_FMC_BOOT_PARAMS`
+/// page. No sysmem FRTS: `PF_KERNEL_ONLY` disables it. The params page points pointing at the WPR meta
+/// (cached sysmem → coherent target) and the LibOS init args (uncached → non-coherent),
+/// as `_kgspMemdescToDmaTarget` maps them. `regkeys` is 0: no CC, no NVLink encryption.
+#[inline(never)]
+fn prepare_r595_fsp_dma(
+    ws: &mut GspWorkspace,
+    dma: &mut LinuxDma,
+    fw_family: GspFirmwareChipFamily,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::gsp_fsp::{GspDmaTarget, GspFmcBootParams};
+    let fmc = nv_rs_core::gpu::gsp_ucode::r595_fmc_for(fw_family).ok_or(-95)?;
+    let image_alloc = (fmc.image.len() as u64).next_multiple_of(0x1000);
+    ws.r595_fmc_image = Some(DmaBuffer::allocate(dma, image_alloc)?);
+    ws.r595_fmc_params = Some(DmaBuffer::allocate(dma, 0x1000)?);
+    let img = ws.r595_fmc_image.as_ref().ok_or(-12)?;
+    unsafe { dma.write_backing(&img.backing, 0, fmc.image) }.map_err(|e| e.0)?;
+    dma.flush_backing(&img.backing).map_err(|e| e.0)?;
+    let wpr = ws.r595_wpr.as_ref().ok_or(-12)?.mapping.address;
+    let libos = ws.r595_libos.as_ref().ok_or(-12)?.mapping.address;
+    GspFmcBootParams {
+        regkeys: 0,
+        wpr_meta_target: GspDmaTarget::CoherentSystem,
+        wpr_meta_size: 256, // sizeof(GspFwWprMeta)
+        wpr_meta_offset: wpr,
+        libos_args_target: GspDmaTarget::NoncoherentSystem,
+        libos_args_offset: libos,
+    }
+    .encode(&mut ws.r595_fmc_params_page);
+    let params = ws.r595_fmc_params.as_ref().ok_or(-12)?;
+    unsafe { dma.write_backing(&params.backing, 0, &ws.r595_fmc_params_page) }.map_err(|e| e.0)?;
+    dma.flush_backing(&params.backing).map_err(|e| e.0)?;
+    Ok(())
+}
+
+/// `gsp_abi=595` boot (`nv_rs_core::gpu::gsp_boot_r595`). Refused with `-EOPNOTSUPP`
+/// before any allocation while no bootstrap exists for the chip
+/// ([`r595_bootstrap_available`]). A boot that reaches `GSP_INIT_DONE` is torn down again
+/// because R595 has no live RPC session yet (level >= 9 then reports `-EOPNOTSUPP`). If
+/// the engine cannot be confirmed stopped, the buffers are kept (a device may still DMA
+/// into them) and `-EIO` is returned.
+#[inline(never)]
+fn boot_gsp_rm_r595(
+    lease: &GpuLease,
+    boot_id: BootId,
+    fw_family: GspFirmwareChipFamily,
+    family: ArchFamily,
+    loaded: &LoadedGspFirmware,
+    level: u32,
+) -> Result<(), i32> {
+    let mut phase = R595Phase::Admission;
+    let r = boot_gsp_rm_r595_phased(lease, boot_id, fw_family, family, loaded, level, &mut phase);
+    // Terminal note for every exit, after retirement or parking (Codex round 16): 0 on
+    // success, else phase << 16 | -errno.
+    note_r595_exit(lease.pci_token(), phase as u32, r);
+    r
+}
+
+/// `NOTE_R595_EXIT`: 0 on success, else `phase << 16 | -errno`. Phase 0 is the R595 entry
+/// before `boot_gsp_rm_r595` (bootstrap availability, boot claim, recovery latch,
+/// firmware request).
+fn note_r595_exit(pci: *mut c_void, phase: u32, r: Result<(), i32>) {
+    let v = match r {
+        Ok(()) => 0,
+        Err(e) => (phase << 16) | (e.unsigned_abs() & 0xffff),
+    };
+    unsafe { nv_rs_bringup_note(pci, NOTE_R595_EXIT, v) };
+}
+
+/// Where a `gsp_abi=595` boot was when it returned (`NOTE_R595_EXIT` bits 16..).
+#[derive(Clone, Copy)]
+#[repr(u32)]
+enum R595Phase {
+    /// Bootstrap availability, recovery latch, park/live-slot admission.
+    Admission = 1,
+    /// Workspace/DMA allocation and staging (`prepare_r595_*`).
+    Prepare = 2,
+    /// Read-only pre-boot checks (GFW boot, fuse, CC).
+    PreBootChecks = 3,
+    /// `pci_set_master`.
+    BusMaster = 4,
+    /// Clock boost, WPR2, FB size, FSP/COT, INIT_DONE, post-init RPCs and unload.
+    Boot = 5,
+    /// Teardown: clock-boost disable, release or park.
+    Teardown = 6,
+}
+
+const NOTE_R595_EXIT: u32 = 0x4753_0007;
+/// FB hub sysmem flush: the pair at admission (0x08 LO, 0x09 HI, must be 0/0) and the
+/// readback after programming (0x0a LO, 0x0b HI).
+const NOTE_R595_FLUSH: u32 = 0x4753_0008;
+
+#[inline(never)]
+fn boot_gsp_rm_r595_phased(
+    lease: &GpuLease,
+    boot_id: BootId,
+    fw_family: GspFirmwareChipFamily,
+    family: ArchFamily,
+    loaded: &LoadedGspFirmware,
+    level: u32,
+    phase: &mut R595Phase,
+) -> Result<(), i32> {
+    let pci = lease.pci_token();
+    let Some(class) = GspBootstrapClass::from_fw_family(fw_family) else {
+        return Err(-95);
+    };
+    let _ = class;
+    if !r595_bootstrap_available(fw_family) {
+        return Err(-95);
+    }
+    // A previous boot left memory the device may still address: never re-enable mastering
+    // or boot again until the GPU has been reset (stock marks it for recovery as well).
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    if r595_recovery_required(gpu_id) {
+        return Err(-16); // -EBUSY (also checked, with the boot claim, by `boot_gsp_rm`)
+    }
+    // Every failure from here on may park the workspace and DMA context. Admit the boot
+    // only if a parking slot is free, so a park never falls into the overflow path that
+    // forgets its owner (Codex K3). The boot claim keeps it free until the boot returns.
+    if !r595_park_slot_free() {
+        return Err(-16);
+    }
+    // Level >= 9 keeps GSP-RM running as a live session: make sure a slot is free before
+    // anything is booted (the boot claim keeps it free until install).
+    if level >= 9 && R595_LIVE_SESSION_ENABLED {
+        let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
+        if !pool.sessions.iter().any(|s| !s.active) {
+            return Err(-12);
+        }
+    }
+    let layout = SharedQueueLayout::silicon_default();
+    *phase = R595Phase::Prepare;
+    let mut ws = HeapWorkspace::allocate()?;
+    let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|e| e.0)?;
+    let prepared = prepare_boot_payload_dma(ws.as_mut(), &mut dma, loaded.bytes(), boot_id)
+        .and_then(|()| prepare_r595_dma(ws.as_mut(), &mut dma, fw_family, &layout))
+        .and_then(|()| prepare_r595_fsp_dma(ws.as_mut(), &mut dma, fw_family))
+        .and_then(|()| prepare_r595_payloads(ws.as_mut(), &mut dma, pci));
+    if let Err(e) = prepared {
+        let _ = retire_r595(gpu_id, pci, ws, dma);
+        return Err(e);
+    }
+
+    *phase = R595Phase::PreBootChecks;
+    let fmc = nv_rs_core::gpu::gsp_ucode::r595_fmc_for(fw_family).ok_or(-95)?;
+    // kgspInitRm: GFW boot complete, production fuse, no CC mode, all read-only and before
+    // bus mastering is enabled. A secure-boot timeout leaves the GPU needing a reset
+    // (stock marks it so), so the latch is set even though nothing was published.
+    let admitted = (|| {
+        let mut guard = unsafe { lease.lock_register_io() }?;
+        let mut probe = R595Host {
+            regs: &mut guard,
+            reg_save_area: [0; 8],
+        };
+        nv_rs_core::gpu::gsp_boot_gb20x::gb20x_pre_boot_checks(
+            &mut probe,
+            nv_rs_core::gpu::gsp_boot_gb20x::Gb20xPolls::SILICON.secure_boot,
+        )
+        .map_err(|e| {
+            if e == nv_rs_core::gpu::gsp_fsp::status::TIMEOUT {
+                r595_latch_recovery(gpu_id);
+            }
+            status_errno(e)
+        })?;
+        // A live WPR2 means an earlier GSP may still run and DMA: refuse before bus
+        // mastering is enabled (read-only; checked again where stock checks it).
+        nv_rs_core::gpu::gsp_boot_gb20x::gb20x_check_wpr2_down(&mut probe).map_err(status_errno)?;
+        // The FB hub sysmem-flush pair must be the reset value: anything else may name a
+        // stale mapping, which this boot could neither safely keep nor restore.
+        let flush = nv_rs_core::gpu::gsp_boot_gb20x::gb20x_read_sysmem_flush(&mut probe)
+            .map_err(status_errno)?;
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_R595_FLUSH, flush.0);
+            nv_rs_bringup_note(pci, NOTE_R595_FLUSH + 1, flush.1);
+        }
+        if flush != (0, 0) {
+            return Err(-16);
+        }
+        Ok(())
+    })();
+    if let Err(e) = admitted {
+        let _ = retire_r595(gpu_id, pci, ws, dma);
+        return Err(e);
+    }
+    // nv_pci_probe's pci_set_master: FSP and GSP-FMC fetch the staged images by DMA. The
+    // cold first-open path reaches here without any other bring-up stage enabling it.
+    *phase = R595Phase::BusMaster;
+    if unsafe { nv_rs_pci_bus_master(pci, true) } != 0 {
+        let _ = retire_r595(gpu_id, pci, ws, dma);
+        return Err(-5);
+    }
+    let mut touched = false;
+    let mut cot_sent = false;
+    // Level >= 9 and the post-INIT_DONE RPCs succeeded: install instead of unloading.
+    let mut keep: Option<nv_rs_core::gpu::gsp_boot_r595::R595Rpc> = None;
+    let mut halted = false;
+    let mut clock_boost = false;
+    // Set before the first FB hub sysmem-flush write: from then on the registers may name
+    // our page, and the page may only go once they verifiably hold the reset pair again.
+    let mut flush_touched = false;
+    *phase = R595Phase::Boot;
+    let res = (|| {
+        let mut guard = unsafe { lease.lock_register_io() }?;
+        {
+            let mut probe = R595Host {
+                regs: &mut guard,
+                reg_save_area: [0; 8],
+            };
+            let st = ws.as_mut();
+            // kgspInitRm: tmrSetCurrentTime after GFW boot (status ignored, as stock), the
+            // offset published as `sysTimerOffsetNs`.
+            let t = crate::clock::LinuxClock.system_time();
+            let os_ns = (u64::from(t.seconds) * 1_000_000 + u64::from(t.microseconds)) * 1000;
+            let off = nv_rs_core::gpu::gsp_boot_gb20x::gb20x_set_current_time(&mut probe, os_ns)
+                .unwrap_or(0);
+            let o = nv_rs_core::gpu::gsp_sysinfo_595::SYS_TIMER_OFFSET_NS_OFFSET;
+            for (i, b) in off.to_le_bytes().iter().enumerate() {
+                st.r595_sysinfo[o + i] = *b;
+            }
+            // kmemsysConstructEngine (GSP client): the sysmem flush page must be programmed
+            // before GSP-RM starts, which only asserts it (attempts 2 and 3: INIT_DONE
+            // NV_ERR_INVALID_STATE with it unset).
+            let flush_pa = st.r595_flush.as_ref().ok_or(-12)?.mapping.address;
+            let words = nv_rs_core::gpu::gsp_boot_gb20x::gb20x_sysmem_flush_words(flush_pa)
+                .map_err(status_errno)?;
+            flush_touched = true;
+            // One readback sample: logged (what GSP-RM will find) and compared.
+            let rb = nv_rs_core::gpu::gsp_boot_gb20x::gb20x_write_sysmem_flush(&mut probe, words)
+                .map_err(status_errno)?;
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_R595_FLUSH + 2, rb.0);
+                nv_rs_bringup_note(pci, NOTE_R595_FLUSH + 3, rb.1);
+            }
+            if rb != words {
+                return Err(-5);
+            }
+            // kgspInitRm: FSP clock-boost capability, published in `GspSystemInfo`.
+            clock_boost = nv_rs_core::gpu::gsp_boot_gb20x::gb20x_query_clock_boost(
+                &mut probe,
+                &mut st.r595_fsp_pkt,
+                nv_rs_core::gpu::gsp_boot_gb20x::Gb20xPolls::SILICON.fsp,
+            );
+            st.r595_sysinfo[nv_rs_core::gpu::gsp_sysinfo_595::CLOCK_BOOST_SUPPORTED_OFFSET] =
+                clock_boost as u8;
+            // _kgspBootGspRm: no live WPR2, checked right before the WPR meta is populated.
+            nv_rs_core::gpu::gsp_boot_gb20x::gb20x_check_wpr2_down(&mut probe)
+                .map_err(status_errno)?;
+        }
+        let fb_size = nv_rs_core::gpu::gsp_boot_r595::usable_fb_size_595(fw_family, &mut |a| {
+            // An unreadable FB-size register must not size the WPR heap.
+            match guard.read(a) {
+                Ok(v) if nv_rs_core::gpu::gsp_boot_r595::valid_reg_read(v) => Ok(v),
+                _ => Err(NvStatus(0x40)),
+            }
+        })
+        .map_err(status_errno)?;
+        let state = ws.as_mut();
+        let payload = payload_boot_dma(state)?;
+        let wpr = state.r595_wpr.as_ref().ok_or(-12)?;
+        let cfg = GspBootConfig {
+            boot_id,
+            fb_size,
+            wpr_meta_dma: wpr.mapping.address,
+            radix3_elf_dma: payload.0,
+            bootloader_dma: payload.3 .0,
+            bootloader_size: payload.3 .1,
+            signature_dma: payload.1,
+            crash_report_dma: payload.2,
+            crash_report_size: gsp_transport::GSP_CRASH_REPORT_BYTES as u32,
+            ring_pages: GSP_RING_PAGES,
+            max_poll_iters: GSP_BOOT_POLL_ITERS,
+            confidential_compute: false,
+        };
+        gsp_transport::prepare_gsp_boot(loaded.bytes(), &cfg, &mut state.wpr_meta, GspAbiVersion::R595)
+            .map_err(status_errno)?;
+        state
+            .wpr_meta
+            .write_le_bytes(&mut state.wpr_bytes)
+            .ok_or(-22)?;
+        unsafe { dma.write_backing(&wpr.backing, 0, &state.wpr_bytes) }.map_err(|e| e.0)?;
+        dma.flush_backing(&wpr.backing).map_err(|e| e.0)?;
+        unsafe { nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 2) };
+        let mut mem = DmaQueueMem {
+            dma: &mut dma,
+            buf: state.r595_queue.as_ref(),
+            pages: &state.r595_queue_pages,
+            len: layout.total_bytes() as usize,
+        };
+        let mut host = R595Host {
+            regs: &mut guard,
+            reg_save_area: [0; 8],
+        };
+        let rpcs = nv_rs_core::gpu::gsp_boot_r595::R595InitRpcs {
+            system_info: &state.r595_sysinfo,
+            registry: &state.r595_registry[..state.r595_registry_len],
+        };
+        let inp = nv_rs_core::gpu::gsp_boot_gb20x::Gb20xFspInputs {
+            fmc_image_dma: state.r595_fmc_image.as_ref().ok_or(-12)?.mapping.address,
+            fmc_hash384: fmc.hash384,
+            fmc_signature: fmc.signature,
+            fmc_public_key: fmc.public_key,
+            fmc_params_dma: state.r595_fmc_params.as_ref().ok_or(-12)?.mapping.address,
+            // `RM_RISCV_UCODE_DESC.appVersion` of the GB202 GspRmBoot image (desc word 7).
+            app_version: 0,
+            clock_boost_supported: clock_boost,
+            polls: nv_rs_core::gpu::gsp_boot_gb20x::Gb20xPolls::SILICON,
+        };
+        let mut bootstrap = nv_rs_core::gpu::gsp_boot_gb20x::Gb20xFspBootstrap {
+            inp,
+            pkt: &mut state.r595_fsp_pkt,
+            cot: &mut state.r595_cot,
+            touched: false,
+            diag: Default::default(),
+            cot_sent: false,
+            target_mask_released: false,
+        };
+        let mut step = nv_rs_core::gpu::gsp_boot_r595::R595Step::Start;
+        let ran = nv_rs_core::gpu::gsp_boot_r595::execute_gsp_boot_r595_traced(
+            &mut host,
+            &mut bootstrap,
+            rpcs,
+            &mut state.r595_q,
+            &mut mem,
+            &layout,
+            &mut state.r595_elem,
+            nv_rs_core::gpu::gsp_boot_r595::R595Polls::SILICON,
+            &mut step,
+        );
+        if let Err(e) = ran {
+            // Which step failed, its raw status, the GSP/FSP registers and the queue element
+            // in hand (attempt-1 analysis: a post-COT failure left no other evidence).
+            note_r595_failure(
+                pci,
+                &mut host,
+                step,
+                e,
+                &state.r595_elem,
+                &state.r595_q,
+                &*bootstrap.pkt,
+                bootstrap.target_mask_released,
+            );
+            // GSP-RM ran (queues linked): dump what it read and logged, for the paired
+            // comparison with the stock oracle capture.
+            if step as u32 >= nv_rs_core::gpu::gsp_boot_r595::R595Step::LinkStatusQueue as u32 {
+                let mut tags: [&[u8]; nv_rs_core::gpu::gsp_boot_args::MAX_LOG_REGIONS] =
+                    [b""; nv_rs_core::gpu::gsp_boot_args::MAX_LOG_REGIONS];
+                if let Some(v) = LibosVersion::for_family(fw_family) {
+                    for (t, r) in tags.iter_mut().zip(nv_rs_core::gpu::gsp_boot_args::log_regions(v)) {
+                        *t = r.tag;
+                    }
+                }
+                dump_r595_failure_memory(
+                    pci,
+                    &mut mem,
+                    &state.r595_logs,
+                    &tags,
+                    &state.r595_rmargs_page,
+                    &state.r595_libos_page,
+                    &state.r595_fmc_params_page,
+                    layout.statq_offset() as usize,
+                );
+            }
+        }
+        touched = bootstrap.touched;
+        cot_sent = bootstrap.cot_sent;
+        if ran.is_err() && bootstrap.diag.stage != nv_rs_core::gpu::gsp_boot_gb20x::Gb20xStage::None {
+            // Registers only now, after every cached note was emitted.
+            bootstrap.capture_diag(&mut host);
+            note_gb20x_diag(pci, &bootstrap.diag);
+            // Either secure-boot wait timing out leaves the GPU needing a reset (stock).
+            if bootstrap.diag.stage == nv_rs_core::gpu::gsp_boot_gb20x::Gb20xStage::SecureBoot {
+                r595_latch_recovery(gpu_id);
+            }
+        }
+        if ran == Err(nv_rs_core::gpu::gsp_boot_r595::NV_ERR_RESET_REQUIRED) {
+            r595_latch_recovery(gpu_id);
+        }
+        let done = ran.map_err(status_errno)?;
+        // A fatal event during the INIT_DONE wait: stock marks the GPU for reset (Codex L1).
+        if done.reset_required_events != 0 {
+            r595_latch_recovery(gpu_id);
+        }
+        // kgspInitRm: `SET_GUEST_SYSTEM_INFO`, then `GET_GSP_STATIC_INFO` (both
+        // `_issueRpcAndWait`, counted sequences, shared fatal state). A failure skips the
+        // rest, as stock does; the unload below runs either way.
+        let mut rpc = nv_rs_core::gpu::gsp_boot_r595::R595Rpc {
+            sequence: done.next_rpc_sequence,
+            // `pRpc->bFatalError` is not cleared by INIT_DONE: a fatal event during the wait
+            // refuses further RPCs (`_kgspRpcSanityCheck`); the unload still awaits HALTED.
+            fatal: done.reset_required_events != 0,
+        };
+        let send = nv_rs_core::gpu::gsp_boot_r595::R595Polls::SILICON.send;
+        let reply = nv_rs_core::gpu::gsp_boot_r595::R595UnloadPolls::SILICON.reply;
+        let post_init = nv_rs_core::gpu::gsp_guest_info_595::set_guest_system_info_r595(
+            &mut host,
+            &mut state.r595_q,
+            &mut mem,
+            &mut state.r595_elem,
+            &mut rpc,
+            &mut state.r595_guest_info,
+            send,
+            reply,
+        )
+        .and_then(|(major, minor)| {
+            unsafe { nv_rs_bringup_note(pci, NOTE_GSP_STATIC_INFO + 3, (major << 8) | minor) };
+            nv_rs_core::gpu::gsp_static_info_595::get_gsp_static_info_r595(
+                &mut host,
+                &mut state.r595_q,
+                &mut mem,
+                &mut state.r595_elem,
+                &mut rpc,
+                send,
+                reply,
+                &mut state.r595_static_info,
+            )
+        });
+        let info = &state.r595_static_info;
+        match &post_init {
+            Ok(()) => unsafe {
+                // FB size in MiB and the internal client handle, as evidence of a live RM.
+                nv_rs_bringup_note(pci, NOTE_GSP_STATIC_INFO, (info.fb_length >> 20) as u32);
+                nv_rs_bringup_note(pci, NOTE_GSP_STATIC_INFO + 1, info.h_internal_client);
+            },
+            Err(e) => unsafe { nv_rs_bringup_note(pci, NOTE_GSP_STATIC_INFO + 2, e.0) },
+        }
+        if level >= 9 && R595_LIVE_SESSION_ENABLED && post_init.is_ok() {
+            keep = Some(rpc);
+            unsafe { nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 4) }; // live session
+            return Ok(());
+        }
+        // No live R595 session yet: unload right away (`kgspUnloadRm` →
+        // `kgspTeardown_GH100`); after a fatal event no RPC is sent but the halt is still
+        // awaited. A clean halt lets the buffers go back.
+        let unloaded = nv_rs_core::gpu::gsp_boot_r595::unload_gsp_rm_r595(
+            &mut host,
+            &mut state.r595_q,
+            &mut mem,
+            &mut state.r595_elem,
+            &mut rpc,
+            nv_rs_core::gpu::gsp_boot_r595::R595UnloadPolls::SILICON,
+        );
+        halted = unloaded.halted;
+        // PMU_HALTED / FORCED_DRIVER_SHUTDOWN: stock marks the GPU for reset. A confirmed
+        // halt still lets the buffers go, but the reset requirement must outlive them.
+        let reset = Err(nv_rs_core::gpu::gsp_boot_r595::NV_ERR_RESET_REQUIRED);
+        if rpc.fatal || post_init == reset || unloaded.status == reset {
+            r595_latch_recovery(gpu_id);
+        }
+        // The unload outcome on its own notes: RPC status (0 or 0x8000_0000 | status) and
+        // the suspend / HALTED observations (bit 1 / bit 0).
+        unsafe {
+            nv_rs_bringup_note(
+                pci,
+                NOTE_GSP_UNLOAD,
+                match unloaded.status {
+                    Ok(()) => 0,
+                    Err(s) => 0x8000_0000 | s.0,
+                },
+            );
+            nv_rs_bringup_note(
+                pci,
+                NOTE_GSP_UNLOAD_STATE,
+                u32::from(unloaded.suspended) << 1 | u32::from(unloaded.halted),
+            );
+        }
+        // Stock (`kgspInitRm`): the post-init failure is the boot's error; the unload that
+        // follows does not replace it.
+        post_init.map_err(status_errno)?;
+        unloaded.status.map_err(status_errno)?;
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_GSP_SEQ_CMDS, done.other_events);
+            nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 3);
+        }
+        Ok(())
+    })();
+
+    // No R595 live session yet: stop GSP and release, as for a boot that is not kept.
+    // GH100+ (`kgspTeardown_GH100`) waits for the RISC-V core to halt after the unload
+    // RPC; a GSP started under FSP COT cannot be falcon-reset, so `stop_gsp_engine` says
+    // "not stopped" for Blackwell and the buffers are kept until a function-level reset.
+    if let (Some(rpc), Ok(())) = (keep, &res) {
+        install_r595_session(gpu_id, pci, family, ws, dma, rpc, clock_boost);
+        return Ok(());
+    }
+    if res.is_ok() {
+        *phase = R595Phase::Teardown;
+    }
+    // FSP state destroy: once the capability was reported, clock boost is turned off again
+    // after the unload or after any failure (WPR2, FB size, WPR preparation, COT, boot);
+    // stock attempts it and only logs a failure.
+    if clock_boost {
+        if let Ok(mut guard) = unsafe { lease.lock_register_io() } {
+            let mut host = R595Host {
+                regs: &mut guard,
+                reg_save_area: [0; 8],
+            };
+            if nv_rs_core::gpu::gsp_boot_gb20x::gb20x_disable_clock_boost(
+                &mut host,
+                &mut ws.as_mut().r595_fsp_pkt,
+                nv_rs_core::gpu::gsp_boot_gb20x::Gb20xPolls::SILICON.fsp,
+            )
+            .is_err()
+            {
+                unsafe { nv_rs_bringup_note(pci, NOTE_GSP_UNLOAD, 0xdead_0002) };
+            }
+        } else {
+            // The register lock was not available: clock boost was left enabled.
+            unsafe { nv_rs_bringup_note(pci, NOTE_GSP_UNLOAD, 0xdead_0005) };
+        }
+    }
+    // Buffers may be freed when FSP was never handed the COT (nothing points the device
+    // at them), or GSP is confirmed halted. Otherwise they stay allocated.
+    let _ = touched;
+    let decision = nv_rs_core::gpu::gsp_boot_r595::r595_teardown(
+        cot_sent,
+        halted,
+        // Only consulted when needed; never true on Blackwell (no falcon reset after FSP).
+        cot_sent && !halted && stop_gsp_engine(lease, family),
+    );
+    if decision == nv_rs_core::gpu::gsp_boot_r595::R595Teardown::Release {
+        // Before anything the device might address is freed or retargeted, the function
+        // stops mastering, verified by config readback (Codex rounds 17 and 31). A boot
+        // that is torn down here (levels 1..8 keep no session) needs no mastering after,
+        // and the next boot re-enables it. A failed clear parks everything.
+        if unsafe { nv_rs_bus_master_off(pci) } != 0 {
+            // Mastering could not be confirmed off: never free what the device might still
+            // address. Keep everything owned and require a reset (Codex round 18).
+            unsafe { nv_rs_bringup_note(pci, NOTE_GSP_UNLOAD, 0xdead_0004) };
+            park_r595(gpu_id, ws, dma, true);
+            return Err(res.err().unwrap_or(-5));
+        }
+        // Drain evidence (Codex round 32): the BME readback's completion already pushed every
+        // earlier posted write ahead of it; non-posted requests still in flight show as
+        // Transactions Pending. Not idle within 100 ms: keep everything owned.
+        if unsafe { nv_rs_pci_wait_no_pending(pci, 100_000) } != 0 {
+            unsafe { nv_rs_bringup_note(pci, NOTE_GSP_UNLOAD, 0xdead_0007) };
+            park_r595(gpu_id, ws, dma, true);
+            return Err(res.err().unwrap_or(-5));
+        }
+        // The flush page is about to be freed: the FB hub must verifiably name nothing again
+        // (the reset pair this boot was admitted with). Mastering is off and drained (above);
+        // 1 ms more margin before the target changes.
+        if flush_touched {
+            let restored = unsafe { lease.lock_register_io() }.ok().and_then(|mut guard| {
+                let mut host = R595Host {
+                    regs: &mut guard,
+                    reg_save_area: [0; 8],
+                };
+                nv_rs_core::gpu::gsp_sequencer::SequencerHost::delay_us(&mut host, 1000);
+                nv_rs_core::gpu::gsp_boot_gb20x::gb20x_write_sysmem_flush(&mut host, (0, 0)).ok()
+            });
+            if restored != Some((0, 0)) {
+                // The register may still name the page: keep it (and everything) owned, and
+                // stop the function from mastering whatever an unload left running.
+                unsafe { nv_rs_bringup_note(pci, NOTE_GSP_UNLOAD, 0xdead_0006) };
+                if unsafe { nv_rs_bus_master_off(pci) } != 0 {
+                    unsafe { nv_rs_bringup_note(pci, NOTE_GSP_UNLOAD, 0xdead_0004) };
+                }
+                park_r595(gpu_id, ws, dma, true);
+                return Err(res.err().unwrap_or(-5));
+            }
+        }
+        // A cleanup failure keeps everything owned (parked) and fails the attempt; an
+        // earlier boot/unload error keeps precedence (stock unload error ordering).
+        if !retire_r595(gpu_id, pci, ws, dma) {
+            return Err(res.err().unwrap_or(-5));
+        }
+    } else {
+        // The COT may have been published and the halt is unconfirmed: contain (no new
+        // requests) but keep every buffer owned, and latch recovery for this GPU. A failed
+        // BME clear is noted; the memory stays owned either way.
+        if unsafe { nv_rs_bus_master_off(pci) } != 0 {
+            unsafe { nv_rs_bringup_note(pci, NOTE_GSP_UNLOAD, 0xdead_0004) };
+        }
+        unsafe { nv_rs_bringup_note(pci, NOTE_GSP_UNLOAD, 0xdead_0001) };
+        park_r595(gpu_id, ws, dma, true);
+        // The original failure keeps precedence (Codex L4); -EIO only when there was none.
+        return Err(res.err().unwrap_or(-5));
+    }
+    match res {
+        // Without a live R595 session the boot was torn down again.
+        Ok(()) if level >= 9 && !R595_LIVE_SESSION_ENABLED => Err(-95),
+        other => other,
+    }
+}
+
+/// Installs a booted R595 GSP-RM as the live session of `gpu_id`: the workspace (every
+/// boot buffer, queue included) and the DMA context stay owned by the session; RM
+/// forwarding reaches the queue through the engine's `R595Link`. A free slot was reserved
+/// at boot entry under the R595 boot claim.
+#[inline(never)]
+fn install_r595_session(
+    gpu_id: u32,
+    pci: *mut c_void,
+    family: ArchFamily,
+    ws: HeapWorkspace,
+    dma: LinuxDma,
+    rpc: nv_rs_core::gpu::gsp_boot_r595::R595Rpc,
+    clock_boost: bool,
+) {
+    let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    let Some(slot) = pool.sessions.iter_mut().find(|s| !s.active) else {
+        // Unreachable: checked at entry. Never free memory a running GSP addresses.
+        park_r595(gpu_id, ws, dma, true);
+        return;
+    };
+    slot.active = true;
+    slot.gpu_id = gpu_id;
+    slot.pci = pci;
+    slot.family = family;
+    slot.engine = GspRpcEngine::new(RingIndices::new(GSP_RING_PAGES), GSP_RPC_POLL_ITERS);
+    slot.workspace = ws.into_raw();
+    slot.dma = Some(dma);
+    let dma_ptr: *mut LinuxDma = match slot.dma.as_mut() {
+        Some(d) => d,
+        None => ptr::null_mut(),
+    };
+    slot.engine.r595 = R595Link {
+        ws: slot.workspace,
+        dma: dma_ptr,
+        rpc,
+        clock_boost,
+    };
 }
 
 /// Executes the Turing–Blackwell GSP-RM firmware loader and boot handshake pipeline:
@@ -1671,6 +3258,30 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         return Ok(());
     }
 
+    // R595 with no bootstrap for this chip: refuse before requesting (and discarding) a
+    // 70+ MB firmware image, so the result is always -EOPNOTSUPP, never -ENOENT.
+    if gsp_abi() == GspAbiVersion::R595
+        && !r595_bootstrap_available(fw_family)
+    {
+        note_r595_exit(pci, 0, Err(-95));
+        return Err(-95);
+    }
+    // R595: one boot at a time, and never for a GPU latched "reset required"; both are
+    // decided before the firmware request and held until the boot returns.
+    let _r595_claim = if gsp_abi() == GspAbiVersion::R595 {
+        let Some(claim) = R595BootClaim::take() else {
+            note_r595_exit(pci, 0, Err(-16));
+            return Err(-16);
+        };
+        if r595_recovery_required(unsafe { nv_rs_pci_gpu_id(pci) }) {
+            note_r595_exit(pci, 0, Err(-16));
+            return Err(-16);
+        }
+        Some(claim)
+    } else {
+        None
+    };
+
     // Request firmware in sleepable process context before locking registers.
     let loaded = match unsafe { LoadedGspFirmware::request(pci, fw_family) } {
         Ok(fw) => {
@@ -1679,9 +3290,16 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         }
         Err(err) => {
             unsafe { nv_rs_bringup_note(pci, NOTE_GSP_FW_STATUS, err as u32) };
+            if gsp_abi() == GspAbiVersion::R595 {
+                note_r595_exit(pci, 0, Err(err));
+            }
             return Err(err);
         }
     };
+
+    if gsp_abi() == GspAbiVersion::R595 {
+        return boot_gsp_rm_r595(lease, boot_id, fw_family, family, &loaded, level);
+    }
 
     let mut ws = HeapWorkspace::allocate()?;
     let mut dma = unsafe { LinuxDma::from_owned_pci(pci, 32) }.map_err(|e| e.0)?;
@@ -2046,6 +3664,7 @@ mod tests {
             offset: 0,
             length: 0x10000,
             flags: 0,
+            kind_override: 0,
             dma_offset: 0,
         };
         let mut mdma_reply = [0u8; MAP_MEMORY_DMA_PAYLOAD_BYTES];

@@ -58,6 +58,7 @@ See [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md) for the complete 3-
 | **Volta (`GV100`)** | Tesla V100 PCIe / SXM2 16GB & 32GB, Quadro GV100, Titan V, **CMP 100-210** | **Live physical silicon verified (0-diff)** on 8× V100-SXM2-32GB (with default `1107 MHz` HBM2 + dynamic P0 boost + 25.781 Gbps NVLink 2.0) |
 | **Maxwell & Pascal** | GTX 750–1080 Ti, Titan X, Tesla M40/M60/P4/P40/P100 | **Native Rust HALs implemented & Unicorn-verified offline** *(awaiting physical silicon test)* |
 | **Turing, Ampere, Hopper, Ada, Blackwell, Rubin** | RTX 20/30/40/50 series, T4, A100, H100/H200, L40S, B100/B200/GB200, GR100, **CMP 30HX–170HX** | **GSP-RM (`620.70.06` / `580`) + MMU V2/V3 HALs wired & verified offline** *(awaiting physical silicon test)* |
+| **Blackwell `GB202` (`gsp_abi=595`)** | RTX PRO 6000 Blackwell Workstation (`10de:2bb1`) | **GSP-RM `595.99.02` boot through the FSP chain of trust verified on physical silicon**: `GSP_INIT_DONE`, `GET_GSP_STATIC_INFO` (96 GB FB), clean unload and RISC-V HALT (bring-up level 1, VFIO guest; gated off by default, see below) |
 
 For the full **43-chip architecture matrix**, **verified workload parity table**, and **disassembly-backed table of unlocked NVIDIA restrictions**, see **[docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md)**.
 
@@ -102,7 +103,7 @@ Key tunable parameters:
 - `live_pci_irq=1` *(default)* — Enables storm-guarded hardware MSI-X/PCI IRQ servicing across PFIFO, PGRAPH, PMU, THERM, and HUB/MMU (`live_pci_irq=0` to disable).
 - `enable_resizable_bar=1` *(default)* — Automatically expands BAR1 to the largest supported ReBAR aperture.
 - `force_p2p=0x11` *(default)* — Enables PCIe P2P Read+Write (`0x211` opts into PCIe P2P Atomics).
-- `gsp_abi=620` *(default)* — Selects GSP-RM `620.70.06` / `620.73.04` MCTP+NVDM framing for Turing–Blackwell–Rubin (`580` for `580.178.04` compat); independent of `driver_version=580.178.04` (which sets the userspace NVML/`libcuda` version string — pass e.g. `driver_version=620.73.04` on 620 userspace hosts).
+- `gsp_abi=620` *(default)* — Selects GSP-RM `620.70.06` / `620.73.04` MCTP+NVDM framing for Turing–Blackwell–Rubin (`580` for `580.178.04` compat; `595` for the `595.99.02` GB20x FSP/COT boot path, built only with `R595_GB20X_FSP_BOOT_ENABLED`); independent of `driver_version=580.178.04` (which sets the userspace NVML/`libcuda` version string — pass e.g. `driver_version=620.73.04` on 620 userspace hosts).
 - `system_memory_pool_retain_mb=0` *(default)* — Trims cached system-memory pages on client close so `MemAvailable` stays accurate.
 
 ### Live `/sys/class/hwmon` Telemetry & Runtime Clock Tuning
@@ -151,6 +152,19 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
 
 ---
 
+## Blackwell `GB202` (RTX PRO 6000) R595 Bring-Up
+
+| Report | What it covers |
+|---|---|
+| [attempt 1](reports/blackwell-gb202-r595-attempt-1-analysis.md) – [3](reports/blackwell-gb202-r595-attempt-3-analysis.md) | FSP/COT accepted and GSP-RM started, but `INIT_DONE` returned `NV_ERR_INVALID_STATE` |
+| [stock oracle run](reports/blackwell-gb202-oracle-analysis.md) | Stock 595.99.02 in the same guest succeeds; field-by-field diff of `GspSystemInfo`, registry and WPR meta |
+| [attempt 4](reports/blackwell-gb202-r595-attempt-4-analysis.md) | **PASS**: the FB hub sysmem-flush pair (`0x8a1d58/5c`) must be programmed before GSP boots |
+| [Codex reviews](reports/blackwell-rtxpro6000-codex-reviews.md) | Adversarial review rounds and their triage |
+
+Run procedure: `python3 tools/blackwell/vfio_gb202_plan.py --level N` (preflight; prints the launch command when READY) → `sudo sh tools/blackwell/run_gb202_attempt.sh <sha> <level>` → `vfio_gb202_plan.py --score <log> <rc>` and `tools/blackwell/decode_r595_notes.py <log>`.
+
+---
+
 ## Repository Layout
 
 ```text
@@ -177,7 +191,8 @@ sudo python3 tools/vm/run_vfio_guest.py --bdf 0000:b3:00.0 --driver rust
 ## Known Limitations & Roadmap
 
 - **GV100 Dynamic V/F Above 1290 MHz:** Raising `NV_THERM_VID0_PWM_1` (`0x20344`, Priv Level 3) above VBIOS boot voltage (`~0.72 V`) for `1425–1530 MHz` across all silicon bins requires full PMU `VFE` + `THERM` + `CLK` + `VOLT` prerequisite bring-up. Until complete, `nvidia_rs.ko` safely caps GPC to `1290 MHz` by default whenever voltage scaling is inactive.
-- **Non-Volta & Display-Attached Silicon:** Maxwell, Pascal, and Turing–Blackwell–Rubin GSP-RM/Display HALs are implemented and verified offline (`119/119` `mock_gv100_diff.py` + `19/19` `oracle_gsp_620.py`), but have not yet been validated on physical non-Volta or display-attached GPUs.
+- **Non-Volta & Display-Attached Silicon:** Maxwell, Pascal, and Turing–Blackwell–Rubin GSP-RM/Display HALs are implemented and verified offline (`119/119` `mock_gv100_diff.py` + `19/19` `oracle_gsp_620.py`), but have not yet been validated on physical non-Volta or display-attached GPUs. The exception is the `GB202` `595.99.02` GSP-RM boot, below.
+- **Blackwell `GB202` / R595 bring-up:** GSP-RM `595.99.02` now boots on a real RTX PRO 6000 Blackwell through the FSP chain of trust, answers `INIT_DONE` and the post-init RPCs, and unloads with the RISC-V core halted (attempt 4). That is bring-up level 1 in a disposable VFIO guest, behind the compile-time gate `R595_GB20X_FSP_BOOT_ENABLED` (off by default). Still open: bring-up levels 2–8, the live R595 RM session (level 9), bare-metal parity (real ACPI data, chipset tables), and repeat runs. Each hardware run is operator-approved.
 - **Discrete PCIe GPUs Only (x86_64 & ARM64):** Tegra integrated SoCs (Jetson Orin / Thor) are not supported.
 
 ---

@@ -50,9 +50,86 @@ pub const fn bootloader_for(family: GspFirmwareChipFamily) -> Option<GspBootUcod
     }
 }
 
+/// GB202 (GB20x: GB202/GB203/GB205/GB206/GB207) GSP-RM boot ucode from the 595.99.02
+/// open-kernel bindata (`kgspGetBinArchiveGspRmBoot_GB202`, `_PROD` labels, chosen by
+/// `kgspGetGspRmBootUcodeStorage_GA102` when debug mode is off). Descriptor
+/// (`RM_RISCV_UCODE_DESC` v6): manifest 0+2560, monitor data 2560+59392, monitor code
+/// 61952+225280, monitor enabled. Licence: `licenses/gsp-gb202-bindata-mit.txt`.
+const GB20X_595_PROD: GspBootUcode = GspBootUcode {
+    image: include_bytes!("ucode/gsp_rm_boot_gb202_prod.bin"),
+    code_offset: 61952,
+    data_offset: 2560,
+    manifest_offset: 0,
+    version: 6,
+};
+
+/// The bootloader a 595.99.02 session uses for `family`. Kept apart from
+/// [`bootloader_for`] so 580/620 sessions never pick up a 595 image.
+pub const fn r595_bootloader_for(family: GspFirmwareChipFamily) -> Option<GspBootUcode> {
+    match family {
+        GspFirmwareChipFamily::Gb20x => Some(GB20X_595_PROD),
+        _ => None,
+    }
+}
+
+/// GSP-FMC image and its signing material for `NVDM_PAYLOAD_COT` (595.99.02,
+/// `kgspGetBinArchiveGspRmFmcGfwProdSigned_*` via `kfspSetupGspImages`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GspFmcImage {
+    pub image: &'static [u8],
+    pub hash384: &'static [u8],
+    pub signature: &'static [u8],
+    pub public_key: &'static [u8],
+}
+
+const GB20X_595_FMC: GspFmcImage = GspFmcImage {
+    image: include_bytes!("ucode/gsp_fmc_gb202_prod_image.bin"),
+    hash384: include_bytes!("ucode/gsp_fmc_gb202_prod_hash.bin"),
+    signature: include_bytes!("ucode/gsp_fmc_gb202_prod_sig.bin"),
+    public_key: include_bytes!("ucode/gsp_fmc_gb202_prod_pkey.bin"),
+};
+
+/// FMC image for a 595.99.02 FSP boot of `family` (`GspRmFmcGfwProdSigned_GB202` covers
+/// GB202/GB203/GB205/GB206/GB207).
+pub const fn r595_fmc_for(family: GspFirmwareChipFamily) -> Option<GspFmcImage> {
+    match family {
+        GspFirmwareChipFamily::Gb20x => Some(GB20X_595_FMC),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gb202_595_images_match_their_descriptors() {
+        let b = r595_bootloader_for(GspFirmwareChipFamily::Gb20x).unwrap();
+        assert_eq!(b.image.len(), 290_816);
+        // The descriptor blob carried next to the image, decoded field by field.
+        let d = include_bytes!("ucode/gsp_rm_boot_gb202_prod_desc.bin");
+        let w = |i: usize| u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap());
+        assert_eq!(d.len(), 92);
+        assert_eq!(w(0), b.version); // version
+        assert_eq!(w(8), b.manifest_offset); // manifestOffset
+        assert_eq!(w(10), b.data_offset); // monitorDataOffset
+        assert_eq!(w(12), b.code_offset); // monitorCodeOffset
+        assert!(w(12) + w(13) <= b.image.len() as u32); // monitor code lies inside the image
+        assert_eq!(w(14), 1); // bIsMonitorEnabled
+        let f = r595_fmc_for(GspFirmwareChipFamily::Gb20x).unwrap();
+        assert_eq!(
+            (
+                f.image.len(),
+                f.hash384.len(),
+                f.signature.len(),
+                f.public_key.len()
+            ),
+            (287_304, 48, 96, 97)
+        );
+        // 580/620 sessions keep their own images.
+        assert!(bootloader_for(GspFirmwareChipFamily::Gb20x).is_none());
+        assert!(r595_bootloader_for(GspFirmwareChipFamily::Gb20y).is_none());
+    }
 
     #[test]
     fn turing_bootloader_matches_580_bindata() {

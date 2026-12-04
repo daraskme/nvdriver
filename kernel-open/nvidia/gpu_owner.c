@@ -393,6 +393,13 @@ void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
     dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
 }
+/* One 32-byte line of a bring-up memory dump: "NVDUMP <tag> <offset> <64 hex>". */
+void nv_rs_bringup_dump(struct nv_rs_pci *pci, const char *tag, u32 tag_len, u32 offset,
+                        const u8 *line)
+{
+    dev_info(nv_rs_pci_device(pci), "NVDUMP %.*s %05x %32phN\n", (int)tag_len, tag, offset,
+             line);
+}
 void nv_rs_hardware_inventory_log(struct nv_rs_pci *pci, u32 offset, u32 value)
 {
     dev_info(nv_rs_pci_device(pci), "inventory %06x %08x\n", offset, value);

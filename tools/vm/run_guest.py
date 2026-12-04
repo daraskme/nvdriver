@@ -3,11 +3,24 @@ from pathlib import Path
 import subprocess,json,hashlib,re,argparse
 from guest_results import validate_guest_results
 parser=argparse.ArgumentParser();parser.add_argument("--iommu",action="store_true");options=parser.parse_args()
-R=Path(__file__).resolve().parents[2];O=R/'target/vm';args=['sudo','-n','-u','geodd','-g','kvm','qemu-system-x86_64','-machine','q35,accel=kvm','-cpu','host','-m','512','-smp','2','-nodefaults','-display','none','-serial','stdio','-monitor','none','-no-reboot','-nic','none','-device','edu,addr=01.0,dma_mask=4294967295','-kernel',str(O/'vmlinuz'),'-initrd',str(O/'initramfs.cpio.gz'),'-append','console=ttyS0 rdinit=/init panic=-1 nokaslr']
+R=Path(__file__).resolve().parents[2];O=R/'target/vm';import pwd,os
+try: pwd.getpwnam('geodd'); runner=['sudo','-n','-u','geodd','-g','kvm']
+except KeyError: runner=[]  # this user can open /dev/kvm directly
+args=runner+['qemu-system-x86_64','-machine','q35,accel=kvm','-cpu','host','-m','512','-smp','2','-nodefaults','-display','none','-serial','stdio','-monitor','none','-no-reboot','-nic','none','-device','edu,addr=01.0,dma_mask=4294967295','-kernel',str(O/'vmlinuz'),'-initrd',str(O/'initramfs.cpio.gz'),'-append','console=ttyS0 rdinit=/init panic=-1 nokaslr kho=off']
 if options.iommu:
  args[args.index('-append')+1]+=' intel_iommu=on iommu.strict=1'
  args+=['-device','intel-iommu,intremap=off,caching-mode=on']
 suffix='-iommu' if options.iommu else ''
+# Replace any earlier result first: every exit below leaves a failed record unless this
+# run itself passes.
+(R/('reports/vm-adapter'+suffix+'-validation.json')).write_text(json.dumps({'passed':False,'validation_errors':['run did not complete'],'exit_code':None,'timeout':False,'guest_results':[]},indent=2)+'\n')
+if not runner and os.geteuid()==0:
+ raise SystemExit('refusing to run the guest as root; run as a user with /dev/kvm access')
+missing=[str(f) for f in (O/'vmlinuz',O/'initramfs.cpio.gz') if not f.is_file()]
+if missing:
+ # Never leave an older PASS standing when this run cannot start.
+ d={'passed':False,'validation_errors':['missing inputs: '+', '.join(missing)],'exit_code':None,'timeout':False,'guest_results':[]}
+ (R/('reports/vm-adapter'+suffix+'-validation.json')).write_text(json.dumps(d,indent=2)+'\n');print(json.dumps(d,indent=2));raise SystemExit(1)
 timeout=False
 try:
  p=subprocess.run(args,capture_output=True,text=True,timeout=90);out=p.stdout+p.stderr;code=p.returncode

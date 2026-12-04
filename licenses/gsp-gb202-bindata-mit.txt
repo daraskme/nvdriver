@@ -1,0 +1,41 @@
+SPDX-FileCopyrightText: Copyright (c) 2016-2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: MIT
+
+This notice covers the GB202 (GB20x) boot images in src/nvidia/src/gpu/ucode/, taken from the
+MIT-licensed open-kernel source at tag 595.99.02 by tools/extract_bindata_595.py:
+
+- gsp_rm_boot_gb202_prod.bin, gsp_rm_boot_gb202_prod_desc.bin:
+  src/nvidia/generated/g_bindata_kgspGetBinArchiveGspRmBoot_GB202.c, labels
+  BINDATA_LABEL_UCODE_IMAGE_PROD / BINDATA_LABEL_UCODE_DESC_PROD (the GSP-RM boot ucode
+  and its RM_RISCV_UCODE_DESC, selected by kgspGetGspRmBootUcodeStorage_GA102 when debug
+  mode is off).
+- gsp_fmc_gb202_prod_{image,hash,sig,pkey}.bin:
+  src/nvidia/generated/g_bindata_kgspGetBinArchiveGspRmFmcGfwProdSigned_GB202.c
+  (kernel/inc/gspcc/bin/g_gsp_gb20x_dyn_prd_gfw_{image,hash,sig,pub_key}.bin), the
+  GSP-FMC image FSP verifies, with its hash, signature and public key for NVDM_PAYLOAD_COT.
+
+They are not taken from the proprietary gsp_ga10x.bin. SHA-256:
+0f2027c18f2e56380a061472c2bacaff7247ad7d423d356a84bf3d9811bd1a48  gsp_fmc_gb202_prod_hash.bin
+d7174df2c31d9e7f732fcc6176de233e8716dbc6e002be99bfcab497a986ed6a  gsp_fmc_gb202_prod_image.bin
+af870e5dde972840588bfb94a87f94b19ad6659dae6e1343dd0d22f16074ba39  gsp_fmc_gb202_prod_pkey.bin
+fd4c064b4da3bca73ba421c32fe31f9e8c1ae3deec1bda347ee9e4c4933d9d17  gsp_fmc_gb202_prod_sig.bin
+eb8d7c1f5ccbcff006a3f68031e973e2cca0853eeba5c4cbcfbc89dba8f36cfe  gsp_rm_boot_gb202_prod.bin
+6f4ecedadb0a7da00feb59a6d8bff7cc428cdfe32ba9b455c067a9393f4c0c91  gsp_rm_boot_gb202_prod_desc.bin
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.

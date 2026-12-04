@@ -1,0 +1,97 @@
+{
+ "note": "Hy-MT3-30B-A3B INT8 (hy-server, ctx 16384, 1 slot) on stock 595.99.02, 2026-12-02 ~02:09-02:12 UTC, GPU otherwise idle (window granted by the GPU scheduler). temperature 0. decode runs reuse a cached prompt; prefill_* rows use unique prompts (no prefix cache), rows = [prompt_tokens, cached_tokens, prefill_s, prefill_tok_s].",
+ "load": {
+  "weights_gb": 30.4,
+  "load_s": 11.2,
+  "process_start_to_health_s": 11.92,
+  "weights_in_page_cache": true
+ },
+ "short_prompt_decode256": {
+  "prompt_tokens": 56,
+  "completion_tokens": [
+   97,
+   97,
+   97
+  ],
+  "cached_tokens": null,
+  "decode_tok_s": [
+   311.2,
+   311.2,
+   311.2
+  ],
+  "prefill_tok_s": [
+   80.3,
+   80.2,
+   80.4
+  ],
+  "prefill_s": [
+   0.0125,
+   0.0125,
+   0.0124
+  ]
+ },
+ "long_prompt_2k_decode128": {
+  "prompt_tokens": 1850,
+  "completion_tokens": [
+   128,
+   128,
+   128
+  ],
+  "cached_tokens": null,
+  "decode_tok_s": [
+   267.0,
+   267.1,
+   267.1
+  ],
+  "prefill_tok_s": [
+   61.9,
+   61.8,
+   62.0
+  ],
+  "prefill_s": [
+   0.0162,
+   0.0162,
+   0.0161
+  ]
+ },
+ "prefill_1858tok": [
+  [
+   1858,
+   null,
+   0.083,
+   22369.0
+  ],
+  [
+   1858,
+   null,
+   0.0831,
+   22323.0
+  ],
+  [
+   1858,
+   null,
+   0.0832,
+   22301.0
+  ]
+ ],
+ "prefill_7378tok": [
+  [
+   7378,
+   null,
+   0.3769,
+   19571.0
+  ],
+  [
+   7378,
+   null,
+   0.3776,
+   19532.0
+  ],
+  [
+   7378,
+   null,
+   0.3773,
+   19552.0
+  ]
+ ]
+}

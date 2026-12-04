@@ -466,20 +466,26 @@ pub fn wait_for_rm_init_done_with_abi<H: SequencerHost>(
     max_polls: u32,
     abi: GspAbiVersion,
 ) -> Result<InitDoneSummary, NvStatus> {
+    if abi == GspAbiVersion::R595 {
+        // R595 uses `msgq` shared memory: `gsp_boot_r595::wait_for_rm_init_done_r595`.
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
     let mut sequencer_cmds_executed = 0u32;
     let mut nocat_records_seen = 0u32;
     let mut last_nocat = None;
     let polls = max_polls.max(1);
     let pstart = match abi {
         GspAbiVersion::R620 => MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES,
-        GspAbiVersion::R580 => MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES,
+        GspAbiVersion::R580 | GspAbiVersion::R595 => MSG_ELEM_HEADER_BYTES + RPC_HEADER_BYTES,
     };
     for _ in 0..polls {
         let received = match abi {
             GspAbiVersion::R620 => recv_rpc_620(host, indices, queue_id, msgq_ring, scratch)?
                 .map(|(_, rpc, plen)| (rpc, plen)),
-            GspAbiVersion::R580 => recv_rpc(host, indices, queue_id, msgq_ring, scratch)?
-                .map(|(_, rpc, plen)| (rpc, plen)),
+            GspAbiVersion::R580 | GspAbiVersion::R595 => {
+                recv_rpc(host, indices, queue_id, msgq_ring, scratch)?
+                    .map(|(_, rpc, plen)| (rpc, plen))
+            }
         };
         match received {
             Some((rpc, plen)) => {
@@ -570,6 +576,10 @@ pub fn boot_payload_sizes(
     abi: GspAbiVersion,
 ) -> Result<GspBootPayloadSizes, NvStatus> {
     let profile = boot_id.profile().ok_or(NvStatus::NOT_SUPPORTED)?;
+    if abi == GspAbiVersion::R595 && profile.family == ArchFamily::Rubin {
+        // 595's `nv_firmware_get_chip_family` has no Rubin case.
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
     let fw = GspFirmware::parse(fw_bytes).map_err(|_| NvStatus(0x25))?;
     // Any release the session's ABI is defined for: R580 has one, R620 has two patch
     // releases (620.70.06 and 620.73.04), and workstations ship only one of them.
@@ -754,11 +764,27 @@ pub fn prepare_gsp_boot(
     if !profile.family.uses_gsp_rm() || !profile.gsp_supported {
         return Err(NvStatus::NOT_SUPPORTED);
     }
+    if abi == GspAbiVersion::R595 && profile.family == ArchFamily::Rubin {
+        return Err(NvStatus::NOT_SUPPORTED); // no Rubin in 595
+    }
     let fw_family = GspFirmwareChipFamily::from_boot_id(&cfg.boot_id);
     if fw_family == GspFirmwareChipFamily::Null {
         return Err(NvStatus::NOT_SUPPORTED);
     }
-    let bootloader = crate::gpu::gsp_ucode::bootloader_for(fw_family);
+    let bootloader = if abi == GspAbiVersion::R595 {
+        crate::gpu::gsp_ucode::r595_bootloader_for(fw_family)
+    } else {
+        crate::gpu::gsp_ucode::bootloader_for(fw_family)
+    };
+    // R595: `kgspPrepareBootBinaryImage` requires the image and its descriptor, and the
+    // WPR meta's size comes from the staged image itself. Refuse a missing image or a
+    // caller size that does not match it instead of publishing zero offsets.
+    if abi == GspAbiVersion::R595 {
+        let u = bootloader.ok_or(NvStatus::NOT_SUPPORTED)?;
+        if cfg.bootloader_size != u.image.len() as u64 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+    }
     let fw = GspFirmware::parse(fw_bytes).map_err(|_| NvStatus(0x25))?;
     if !fw.validate_version_any(accepted_fw_versions(abi)) {
         return Err(NvStatus(0x25)); // NV_ERR_INVALID_DATA
@@ -770,7 +796,29 @@ pub fn prepare_gsp_boot(
     let fwimage_bytes = fwimage.len() as u64;
     let signature_bytes = signature.len() as u64;
     let radix3 = GspRadix3Layout::compute(fwimage_bytes).ok_or(NvStatus(0x5b))?;
-    let gsp_fw_heap_size = calculate_wpr_heap_size(cfg.fb_size, 0, 64, 512, u32::MAX, 0, 0);
+    // R595 `kgspGetFrtsSize_HAL`: `_b2b553` (0) on GA100, GB10B, GB20B and GB20C,
+    // `_TU102` (1 MiB) elsewhere. Other ABIs keep 1 MiB.
+    let frts_size: u64 = if abi == GspAbiVersion::R595
+        && (fw_family == GspFirmwareChipFamily::Ga100
+            || matches!(
+                (profile.family, profile.boot42_impl),
+                (ArchFamily::Blackwell1, 0xb) | (ArchFamily::Blackwell2, 0xb | 0xc)
+            )) {
+        0
+    } else {
+        0x10_0000
+    };
+    // R595 sizes the firmware heaps with 595's formula and per-chip HALs; the other ABIs
+    // keep their existing sizing.
+    let (gsp_fw_heap_size, non_wpr_heap_size) = if abi == GspAbiVersion::R595 {
+        crate::gpu::gsp_boot_r595::fw_heap_sizes_595(fw_family, cfg.fb_size)
+            .ok_or(NvStatus::NOT_SUPPORTED)?
+    } else {
+        (
+            calculate_wpr_heap_size(cfg.fb_size, 0, 64, 512, u32::MAX, 0, 0),
+            0x10_0000,
+        )
+    };
 
     *wpr_meta_out = match profile.family {
         ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => {
@@ -779,7 +827,7 @@ pub fn prepare_gsp_boot(
                 vga_workspace_offset: None,
                 fb_cap_offset: None,
                 top_reserved_size: 0,
-                frts_size: 0x10_0000,
+                frts_size,
                 sysmem_addr_of_radix3_elf: cfg.radix3_elf_dma,
                 size_of_radix3_elf: fwimage_bytes,
                 sysmem_addr_of_bootloader: cfg.bootloader_dma,
@@ -789,7 +837,7 @@ pub fn prepare_gsp_boot(
                 bootloader_manifest_offset: bootloader.map_or(0, |u| u64::from(u.manifest_offset)),
                 sysmem_addr_of_signature: cfg.signature_dma,
                 size_of_signature: signature_bytes,
-                non_wpr_heap_size: 0x10_0000,
+                non_wpr_heap_size,
                 gsp_fw_heap_size,
                 sysmem_addr_of_crash_report: cfg.crash_report_dma,
                 size_of_crash_report: cfg.crash_report_size,
@@ -802,8 +850,29 @@ pub fn prepare_gsp_boot(
         | ArchFamily::Blackwell1
         | ArchFamily::Blackwell2
         | ArchFamily::Rubin => {
+            // R595: `kpmuReservedMemorySizeGet` — self-init PMU on GB100/GB102/GB11x and all
+            // GB20x (incl. GB20B/GB20C), none on GH100 or GB10B. Other ABIs keep 4 MiB.
+            let pmu_reserved_size = if abi == GspAbiVersion::R595 {
+                let self_init = matches!(
+                    (profile.family, profile.boot42_impl),
+                    (ArchFamily::Blackwell2, _) | (ArchFamily::Blackwell1, 0..=0xa | 0xc..)
+                );
+                if self_init {
+                    crate::gpu::gsp_fsp::PMU_RESERVED_SELF_INIT as u32 // 0x192_0000 fits
+                } else {
+                    0
+                }
+            } else {
+                0x40_0000
+            };
+            // R595: `memdescGetSize(pSignatureMemdesc)`, the 256-byte aligned allocation.
+            let size_of_signature = if abi == GspAbiVersion::R595 {
+                align_up(signature_bytes, GSP_SIGNATURE_DMA_ALIGN)
+            } else {
+                signature_bytes
+            };
             let inp = Gh100WprInputs {
-                pmu_reserved_size: 0x40_0000,
+                pmu_reserved_size,
                 sysmem_addr_of_radix3_elf: cfg.radix3_elf_dma,
                 size_of_radix3_elf: fwimage_bytes,
                 sysmem_addr_of_bootloader: cfg.bootloader_dma,
@@ -812,20 +881,20 @@ pub fn prepare_gsp_boot(
                 bootloader_data_offset: bootloader.map_or(0, |u| u64::from(u.data_offset)),
                 bootloader_manifest_offset: bootloader.map_or(0, |u| u64::from(u.manifest_offset)),
                 sysmem_addr_of_signature: cfg.signature_dma,
-                size_of_signature: signature_bytes,
-                non_wpr_heap_size: 0x10_0000,
+                size_of_signature,
+                non_wpr_heap_size,
                 gsp_fw_heap_size,
-                frts_size: 0x10_0000,
+                frts_size,
                 vf_partition_count: 0,
                 sysmem_addr_of_crash_report: cfg.crash_report_dma,
                 size_of_crash_report: cfg.crash_report_size,
                 sriov_enabled: false,
             };
+            // `kgspPopulateWprMeta_GB10B` is bound for GB10B, GB20B and GB20C only.
             if matches!(
-                profile.family,
-                ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin
-            ) && profile.boot42_impl == 0xb
-            {
+                (profile.family, profile.boot42_impl),
+                (ArchFamily::Blackwell1, 0xb) | (ArchFamily::Blackwell2, 0xb | 0xc)
+            ) {
                 init_wpr_meta_gb10b(&inp)
             } else {
                 init_wpr_meta_gh100(&inp)
@@ -882,6 +951,10 @@ pub fn execute_gsp_boot_with_abi<H: SequencerHost>(
     scratch: &mut [u8],
     abi: GspAbiVersion,
 ) -> Result<GspBootOutcome, NvStatus> {
+    if abi == GspAbiVersion::R595 {
+        // R595 uses `msgq` shared memory: `gsp_boot_r595::execute_gsp_boot_r595`.
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
     if cfg.ring_pages < 2 || scratch.len() < MSG_PAGE_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -925,7 +998,7 @@ pub fn execute_gsp_boot_with_abi<H: SequencerHost>(
                 payload,
                 0,
             ),
-            GspAbiVersion::R580 => send_rpc(
+            GspAbiVersion::R580 | GspAbiVersion::R595 => send_rpc(
                 host,
                 indices,
                 PRIMARY_QUEUE_ID,
@@ -1865,15 +1938,145 @@ mod tests {
             0x2_0000,
             32 << 30,
         );
-        // Blackwell SoC GB20B (arch 0x1b, impl 0xb) -> gsp_ga10x.bin, 0 VGA workspace (`_nv041390rm`)
+        // Blackwell SoC GB20B (arch 0x1b, impl 0xb) -> gsp_ga10x.bin, 0 VGA workspace (`_nv041390rm`).
+        // Signature: `nv_firmware_get_chip_family` maps GB2XX impl >= GB20B to gb20y (580 and 595).
         run_arch_boot_and_rm_control_loopback(
             0x1bb0_00a1,
             0x1bb0_0000,
             "nvidia/580.178.04/gsp_ga10x.bin",
-            ".fwsignature_gb20x",
+            ".fwsignature_gb20y",
             0,
             32 << 30,
         );
+    }
+
+    /// The GspFwWprMeta stock 595.99.02 built for this GB202 in the KVM/VFIO guest where
+    /// GSP-RM initialised (oracle capture, `reports/blackwell-gb202-oracle-analysis.md`).
+    const STOCK_GB202_WPR_META: &[u8; 256] = include_bytes!("stock_gb202_wpr_meta.bin");
+
+    #[test]
+    fn r595_gb202_wpr_meta_matches_the_stock_oracle_capture() {
+        let u64_at =
+            |o: usize| u64::from_le_bytes(STOCK_GB202_WPR_META[o..o + 8].try_into().unwrap());
+        let boot_id = BootId::from_pmc_boot(0x1b20_00a1, 0x1b20_0000);
+        let elf = build_sim_gsp_elf(b"595.99.02\0", ".fwsignature_gb20x", 0x1_0000);
+        // The same DMA addresses stock used, so every field is comparable.
+        let cfg = GspBootConfig {
+            boot_id,
+            fb_size: 97_887 << 20,
+            wpr_meta_dma: 0x1_0000_0000,
+            radix3_elf_dma: u64_at(0x10),
+            bootloader_dma: u64_at(0x20),
+            bootloader_size: u64_at(0x28),
+            signature_dma: u64_at(0x48),
+            crash_report_dma: u64_at(0xe0),
+            crash_report_size: 0x1000,
+            ring_pages: 4,
+            max_poll_iters: 1,
+            confidential_compute: false,
+        };
+        let mut m = GspFwWprMeta::zeroed();
+        prepare_gsp_boot(&elf, &cfg, &mut m, GspAbiVersion::R595).unwrap();
+        let mut ours = [0u8; 256];
+        let mut put = |o: usize, b: &[u8]| ours[o..o + b.len()].copy_from_slice(b);
+        for (o, v) in [
+            (0x00, m.magic),
+            (0x08, m.revision),
+            (0x10, m.sysmem_addr_of_radix3_elf),
+            (0x18, m.size_of_radix3_elf),
+            (0x20, m.sysmem_addr_of_bootloader),
+            (0x28, m.size_of_bootloader),
+            (0x30, m.bootloader_code_offset),
+            (0x38, m.bootloader_data_offset),
+            (0x40, m.bootloader_manifest_offset),
+            (0x48, m.sysmem_addr_of_signature),
+            (0x50, m.size_of_signature),
+            (0x58, m.gsp_fw_rsvd_start),
+            (0x60, m.non_wpr_heap_offset),
+            (0x68, m.non_wpr_heap_size),
+            (0x70, m.gsp_fw_wpr_start),
+            (0x78, m.gsp_fw_heap_offset),
+            (0x80, m.gsp_fw_heap_size),
+            (0x88, m.gsp_fw_offset),
+            (0x90, m.boot_bin_offset),
+            (0x98, m.frts_offset),
+            (0xa0, m.frts_size),
+            (0xa8, m.gsp_fw_wpr_end),
+            (0xb0, m.fb_size),
+            (0xb8, m.vga_workspace_offset),
+            (0xc0, m.vga_workspace_size),
+            (0xc8, m.boot_count),
+            (0xe0, m.sysmem_addr_of_crash_report),
+            (0xf8, m.verified),
+        ] {
+            put(o, &v.to_le_bytes());
+        }
+        for (i, w) in m.partition_rpc_padding.iter().enumerate() {
+            put(0xd0 + 4 * i, &w.to_le_bytes());
+        }
+        put(0xe8, &m.size_of_crash_report.to_le_bytes());
+        put(0xec, &m.ls_ucode_version.to_le_bytes());
+        put(
+            0xf0,
+            &[
+                m.gsp_fw_heap_vf_partition_count,
+                m.flags,
+                m.padding[0],
+                m.padding[1],
+            ],
+        );
+        put(0xf4, &m.pmu_reserved_size.to_le_bytes());
+        // sizeOfRadix3Elf and sizeOfSignature come from the image: the simulated ELF has a
+        // 64-byte signature (-> 0x100 after the 256-byte alignment) where the real
+        // `.fwsignature_gb20x` is 0x1000 (stock's value, and align_up(0x1000) == 0x1000).
+        assert_eq!(m.size_of_signature, 0x100);
+        let from_image = |i: usize| (0x18..0x20).contains(&i) || (0x50..0x58).contains(&i);
+        let diff: std::vec::Vec<usize> = (0..256)
+            .filter(|&i| !from_image(i) && ours[i] != STOCK_GB202_WPR_META[i])
+            .collect();
+        assert!(diff.is_empty(), "WPR meta differs from stock at {diff:x?}");
+    }
+
+    #[test]
+    fn r595_gb202_wpr_meta_uses_595_sizes() {
+        // GB202 (arch 0x1b, impl 0x2), 96 GiB, 595.99.02 container.
+        let boot_id = BootId::from_pmc_boot(0x1b20_00a1, 0x1b20_0000);
+        let elf = build_sim_gsp_elf(b"595.99.02\0", ".fwsignature_gb20x", 0x1_0000);
+        let mut cfg = GspBootConfig {
+            boot_id,
+            fb_size: 97_887 << 20,
+            wpr_meta_dma: 0x1_0000_0000,
+            radix3_elf_dma: 0x2_0000_0000,
+            bootloader_dma: 0x2_1000_0000,
+            bootloader_size: 290_816, // GB202 GspRmBoot prod image
+            signature_dma: 0x2_2000_0000,
+            crash_report_dma: 0x2_3000_0000,
+            crash_report_size: 0x1000,
+            ring_pages: 4,
+            max_poll_iters: 1,
+            confidential_compute: false,
+        };
+        let mut m = GspFwWprMeta::zeroed();
+        prepare_gsp_boot(&elf, &cfg, &mut m, GspAbiVersion::R595).unwrap();
+        assert_eq!(m.gsp_fw_heap_size, 141 << 20);
+        assert_eq!(m.non_wpr_heap_size, 3 << 20);
+        assert_eq!(m.pmu_reserved_size, 0x192_0000);
+        assert_eq!(m.vga_workspace_size, 128 * 1024);
+        assert_eq!(m.frts_size, 0x10_0000);
+        // R580 keeps its own sizing.
+        let elf580 = build_sim_gsp_elf(b"580.178.04\0", ".fwsignature_gb20x", 0x1_0000);
+        assert_eq!(m.size_of_bootloader, 290_816);
+        assert_eq!(m.bootloader_code_offset, 61_952);
+        assert_eq!(m.bootloader_data_offset, 2_560);
+        // A truncated bootloader size is refused for R595.
+        cfg.bootloader_size = 0x1_0000;
+        assert_eq!(
+            prepare_gsp_boot(&elf, &cfg, &mut GspFwWprMeta::zeroed(), GspAbiVersion::R595),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+        let mut m580 = GspFwWprMeta::zeroed();
+        prepare_gsp_boot(&elf580, &cfg, &mut m580, GspAbiVersion::R580).unwrap();
+        assert_eq!(m580.pmu_reserved_size, 0x40_0000);
     }
 
     #[test]

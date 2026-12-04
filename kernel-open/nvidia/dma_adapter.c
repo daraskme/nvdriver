@@ -14,7 +14,10 @@
 #include "pci_adapter.h"
 #endif
 #include "dma_adapter.h"
-#define NV_RS_DMA_SLOTS 64
+/* One record per allocation. A GSP boot needs ~35 firmware runs plus ~20 boot buffers,
+ * and the R595 queue fallback 129 single pages (GspMsgQueuesInit accepts a
+ * non-contiguous queue), so 64 cannot hold the fallback. */
+#define NV_RS_DMA_SLOTS 256
 /*
  * Per-allocation ceiling. No GSP boot request needs one huge coherent buffer: the
  * `kgspCreateRadix3` page tables are a separate 69,632-byte allocation for the

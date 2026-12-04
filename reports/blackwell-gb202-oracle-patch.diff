@@ -1,0 +1,163 @@
+diff -ru /home/darask/src/open-gpu-kernel-modules-595.99.02/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
+--- /home/darask/src/open-gpu-kernel-modules-595.99.02/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c	2026-12-02 10:56:46.108273755 +0900
++++ src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c	2026-12-04 13:45:02.971534897 +0900
+@@ -1129,6 +1129,8 @@
+ }
+ 
+ 
++static void _nvOracleDump(const char *tag, NvU64 id8, const NvU8 *p, NvU32 len);
++
+ static NV_STATUS
+ _kgspRpcUcodeLibosPrint
+ (
+@@ -1138,6 +1140,18 @@
+ {
+     RPC_PARAMS(ucode_libos_print, _v1E_08);
+ 
++    // NVORACLE: each UCODE_LIBOS_PRINT as received, for the paired comparison.
++    {
++        static NvU32 nvOraclePrints = 0;
++        NvU32 n = rpc_params->libosPrintBufSize;
++        NvU32 captured = (nvOraclePrints < 8) ? (n > 0x800 ? 0x800 : n) : 0;
++        NV_PRINTF(LEVEL_ERROR, "NVORACLE ucodeprint %u eng 0x%x size %u captured %u\n",
++                  nvOraclePrints, rpc_params->ucodeEngDesc, n, captured);
++        if (captured != 0)
++            _nvOracleDump("ucodeprint", 0, (const NvU8 *)rpc_params->libosPrintBuf, captured);
++        nvOraclePrints++;
++    }
++
+     // Check ucodes registered with the libos print mechanism
+     switch (rpc_params->ucodeEngDesc)
+     {
+@@ -4726,6 +4740,24 @@
+     // Populate WPR meta structure (requires knowing FB size on dGPU, which depends on GFW_BOOT)
+     NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, kgspPopulateWprMeta_HAL(pGpu, pKernelGsp, pGspFw));
+ 
++    // NVORACLE: the populated GspFwWprMeta (256 bytes). Diagnostic build only.
++    {
++        const NvU8 *pM = (const NvU8 *)pKernelGsp->pWprMeta;
++        NvU32 off, j;
++        for (off = 0; off < 256; off += 32)
++        {
++            char line[65];
++            for (j = 0; j < 32; j++)
++            {
++                static const char hx[] = "0123456789abcdef";
++                line[2 * j] = hx[pM[off + j] >> 4];
++                line[2 * j + 1] = hx[pM[off + j] & 15];
++            }
++            line[64] = 0;
++            NV_PRINTF(LEVEL_ERROR, "NVORACLE wpr %03x %s\n", off, line);
++        }
++    }
++
+     {
+         // If the new FB layout requires a scrubber ucode to scrub additional space, prepare it now
+         NV_CHECK_OK_OR_RETURN(LEVEL_ERROR, _kgspPrepareScrubberImageIfNeeded(pGpu, pKernelGsp));
+@@ -6084,6 +6116,32 @@
+ /*!
+  * Wait for GSP-RM initialization to complete.
+  */
++// NVORACLE: "NVORACLE dump <tag> <off> <64 hex>", all-zero lines skipped.
++static void _nvOracleDump(const char *tag, NvU64 id8, const NvU8 *p, NvU32 len)
++{
++    NvU32 off, j;
++    if (p == NULL)
++        return;
++    for (off = 0; off < len; off += 32)
++    {
++        static const char hx[] = "0123456789abcdef";
++        char line[65];
++        NvBool nz = NV_FALSE;
++        for (j = 0; j < 32; j++)
++        {
++            NvU8 b = (off + j < len) ? p[off + j] : 0;
++            nz |= (b != 0);
++            line[2 * j] = hx[b >> 4];
++            line[2 * j + 1] = hx[b & 15];
++        }
++        line[64] = 0;
++        if (nz && id8 != 0)
++            NV_PRINTF(LEVEL_ERROR, "NVORACLE dump log.%llx %05x %s\n", id8, off, line);
++        else if (nz)
++            NV_PRINTF(LEVEL_ERROR, "NVORACLE dump %s %05x %s\n", tag, off, line);
++    }
++}
++
+ NV_STATUS
+ kgspWaitForRmInitDone_IMPL
+ (
+@@ -6109,6 +6167,35 @@
+     // Now check if RPC really succeeded (NV_VGPU_MSG_RESULT_* are defined to
+     // equivalent NV_STATUS codes in RM).
+     //
++    // NVORACLE: the INIT_DONE verdict GSP-RM gave stock. Diagnostic build only.
++    NV_PRINTF(LEVEL_ERROR, "NVORACLE initdone result 0x%x private 0x%x\n",
++              RPC_HDR->rpc_result, RPC_HDR->rpc_result_private);
++    // NVORACLE v2: what GSP-RM read from memory and logged during init, for the paired
++    // comparison with nvidia-driver-rs (attempt-3 analysis). Zero lines are skipped.
++    {
++        NvU32 i;
++        // FB hub sysmem flush (kmemsysProgramSysmemFlushBuffer_GB10B), as GSP-RM found it.
++        NV_PRINTF(LEVEL_ERROR, "NVORACLE flush lo 0x%x hi 0x%x\n",
++                  GPU_REG_RD32(pGpu, 0x008a1d58), GPU_REG_RD32(pGpu, 0x008a1d5c));
++        _nvOracleDump("rmargs", 0, (const NvU8 *)pKernelGsp->pGspArgumentsCached,
++                      sizeof(GSP_ARGUMENTS_CACHED));
++        _nvOracleDump("libos", 0, (const NvU8 *)pKernelGsp->pLibosInitArgumentsCached, 0x400);
++        if (pKernelGsp->pGspFmcArgumentsCached != NULL)
++            _nvOracleDump("fmcparams", 0, (const NvU8 *)pKernelGsp->pGspFmcArgumentsCached,
++                          sizeof(GSP_FMC_BOOT_PARAMS));
++        for (i = 0; i < NV_ARRAY_ELEMENTS(pKernelGsp->rmLibosLogMem); i++)
++        {
++            RM_LIBOS_LOG_MEM *pLog = &pKernelGsp->rmLibosLogMem[i];
++            NvU64 size, used;
++            if (pLog->pTaskLogBuffer == NULL || pLog->pTaskLogDescriptor == NULL)
++                continue;
++            size = memdescGetSize(pLog->pTaskLogDescriptor);
++            used = (pLog->pTaskLogBuffer[0] + 2) * 8;
++            if (used > size) used = size;
++            if (used > 0x2000) used = 0x2000;
++            _nvOracleDump("log", pLog->id8, (const NvU8 *)pLog->pTaskLogBuffer, (NvU32)used);
++        }
++    }
+     NV_ASSERT_OK_OR_RETURN(RPC_HDR->rpc_result);
+ 
+     pGpu->gspRmInitialized = NV_TRUE;
+diff -ru /home/darask/src/open-gpu-kernel-modules-595.99.02/src/nvidia/src/kernel/gpu/gsp/message_queue_cpu.c src/nvidia/src/kernel/gpu/gsp/message_queue_cpu.c
+--- /home/darask/src/open-gpu-kernel-modules-595.99.02/src/nvidia/src/kernel/gpu/gsp/message_queue_cpu.c	2026-12-02 10:56:46.108273755 +0900
++++ src/nvidia/src/kernel/gpu/gsp/message_queue_cpu.c	2026-12-04 12:38:06.726105181 +0900
+@@ -530,6 +530,34 @@
+         *pData = 0xFFFFFFFF;
+     }
+ 
++    // NVORACLE: dump the first command-queue messages (init RPCs) as sent, for a byte
++    // diff against nvidia-driver-rs. Diagnostic build only.
++    {
++        static NvU32 nvOracleSent = 0;
++        NvU32 fn = pCQE->rpc.function;
++        // Init RPCs only (GSP_SET_SYSTEM_INFO, SET_REGISTRY, CONTINUATION_RECORD), bounded.
++        if ((fn == 0x48 || fn == 0x49 || fn == 0x47) && nvOracleSent < 16)
++        {
++            NvU32 off, j;
++            NV_PRINTF(LEVEL_ERROR, "NVORACLE tx %u len %u fn 0x%x seq %u gpu %x\n", nvOracleSent,
++                      msgLen, fn, pCQE->seqNum, pGpu->gpuInstance);
++            for (off = 0; off < msgLen; off += 32)
++            {
++                char line[32 * 2 + 1];
++                for (j = 0; j < 32; j++)
++                {
++                    static const char hx[] = "0123456789abcdef";
++                    NvU8 b = (off + j < msgLen) ? pSrc[off + j] : 0;
++                    line[2 * j] = hx[b >> 4];
++                    line[2 * j + 1] = hx[b & 15];
++                }
++                line[64] = 0;
++                NV_PRINTF(LEVEL_ERROR, "NVORACLE %u %05x %s\n", nvOracleSent, off, line);
++            }
++            nvOracleSent++;
++        }
++    }
++
+     for (i = 0; i < pCQE->elemCount; i++)
+     {
+         NvU32 timeoutFlags = 0;

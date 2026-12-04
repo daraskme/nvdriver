@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <errno.h>
 #include <assert.h>
+typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef uint64_t resource_size_t;
@@ -21,6 +22,16 @@ typedef uint64_t resource_size_t;
 #define WRITE_ONCE(v,n) ((v)=(n))
 #define container_of(ptr,type,field) ((type*)((char*)(ptr)-offsetof(type,field)))
 struct mutex {int placeholder;};
+/* Time for the PCI drain wait (nv_rs_pci_wait_no_pending): a monotonic counter that the
+ * mock sleep advances, so deadlines expire deterministically in tests. */
+#ifndef NSEC_PER_USEC
+#define NSEC_PER_USEC 1000ULL
+#endif
+static unsigned long long nv_rs_mock_now_ns;
+/* Simulated duration of one config read (a slow read can cross a deadline). */
+static unsigned long long nv_rs_mock_config_read_ns;
+static unsigned long long ktime_get_ns(void){return nv_rs_mock_now_ns;}
+static void usleep_range(unsigned long lo,unsigned long hi){(void)hi;nv_rs_mock_now_ns+=lo*1000ULL;}
 static void mutex_init(struct mutex*m){(void)m;}
 static void mutex_lock(struct mutex*m){(void)m;}
 static void mutex_unlock(struct mutex*m){(void)m;}
@@ -38,7 +49,7 @@ static bool kref_get_unless_zero(struct kref*k){if(!k->count)return false;k->cou
 static void kref_put(struct kref*k,void(*release)(struct kref*)){assert(k->count);if(!--k->count)release(k);}
 struct device {u64 mask;};
 struct pci_driver {const char *name;};
-struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;};
+struct pci_dev {struct pci_driver *driver;unsigned int vendor,class,domain,bus,slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master,bme_stuck;resource_size_t start,length;unsigned long flags;};
 static int fail_at,allocations,warnings;
 static struct pci_dev *current,*lookup_device;
 static unsigned int lookup_calls,lookup_gets,lookup_puts,mmio_reads,mmio_writes;
@@ -59,7 +70,7 @@ static struct pci_dev*pci_get_domain_bus_and_slot(int domain,unsigned int bus,un
  lookup_gets++;return pci_dev_get(lookup_device);
 }
 static int pci_read_config_dword(struct pci_dev*p,unsigned int offset,u32*value){
- assert(p==lookup_device&&offset<=0xffc&&!(offset&3));config_reads++;
+ assert(p==lookup_device&&offset<=0xffc&&!(offset&3));config_reads++;nv_rs_mock_now_ns+=nv_rs_mock_config_read_ns;
  *value=config_read_error?UINT32_MAX:config_space[offset/4];return config_read_error;
 }
 static unsigned long pci_resource_flags(struct pci_dev*p,int bar){(void)bar;return p->flags;}
@@ -75,8 +86,17 @@ static void*pci_iomap_range(struct pci_dev*p,int bar,unsigned long offset,unsign
 static void pci_iounmap(struct pci_dev*p,void*mem){assert(mem==mmio&&p->mappings);p->mappings--;}
 static int dma_set_mask_and_coherent(struct device*d,u64 mask){if(fail_at==5)return -EIO;d->mask=mask;return 0;}
 static bool pci_dev_is_disconnected(struct pci_dev*p){return p->disconnected;}
+#define PCI_COMMAND 0x04
+#define PCI_COMMAND_MASTER 0x4
+/* Command register as the mock models it: Bus Master Enable mirrors `master`; a
+ * disconnected function reads all ones. */
+static int pci_read_config_word(struct pci_dev*p,unsigned int offset,u16*value){
+    if(offset!=PCI_COMMAND)return -1;
+    *value=p->disconnected?0xffff:(u16)(0x0002|(p->master?PCI_COMMAND_MASTER:0)); /* MEM decode on */
+    return 0;
+}
 static void pci_set_master(struct pci_dev*p){p->master=true;}
-static void pci_clear_master(struct pci_dev*p){p->master=false;}
+static void pci_clear_master(struct pci_dev*p){if(!p->bme_stuck)p->master=false;}
 #ifdef NV_RS_PCI_MOCK_FALCON
 static u32 nv_rs_fixture_mmio_read(const u32 *address);
 #endif

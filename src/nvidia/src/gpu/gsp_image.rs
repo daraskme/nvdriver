@@ -13,6 +13,8 @@ pub const EXPECTED_FW_VERSION: &str = "580.178.04";
 pub const EXPECTED_FW_VERSION_620: &str = "620.70.06";
 /// Expected `.fwversion` string embedded in NVIDIA 620.73.04 GSP-RM ELF containers.
 pub const EXPECTED_FW_VERSION_620_73: &str = "620.73.04";
+/// Expected `.fwversion` string embedded in NVIDIA 595.99.02 GSP-RM ELF containers.
+pub const EXPECTED_FW_VERSION_595: &str = "595.99.02";
 
 /// One GSP-RM firmware release: the `.fwversion` its containers carry and the
 /// `nvidia/<release>/` directory the stock driver loads them from.
@@ -21,6 +23,7 @@ pub enum GspFwRelease {
     V580_178_04,
     V620_70_06,
     V620_73_04,
+    V595_99_02,
 }
 
 impl GspFwRelease {
@@ -30,6 +33,7 @@ impl GspFwRelease {
             Self::V580_178_04 => EXPECTED_FW_VERSION,
             Self::V620_70_06 => EXPECTED_FW_VERSION_620,
             Self::V620_73_04 => EXPECTED_FW_VERSION_620_73,
+            Self::V595_99_02 => EXPECTED_FW_VERSION_595,
         }
     }
 
@@ -39,6 +43,7 @@ impl GspFwRelease {
             Self::V580_178_04 => "580.178.04",
             Self::V620_70_06 => "620.70.06",
             Self::V620_73_04 => "620.73.04",
+            Self::V595_99_02 => "595.99.02",
         }
     }
 }
@@ -50,6 +55,7 @@ pub const fn releases_for_abi(abi: GspAbiVersion) -> &'static [GspFwRelease] {
     match abi {
         GspAbiVersion::R580 => &[GspFwRelease::V580_178_04],
         GspAbiVersion::R620 => &[GspFwRelease::V620_70_06, GspFwRelease::V620_73_04],
+        GspAbiVersion::R595 => &[GspFwRelease::V595_99_02],
     }
 }
 
@@ -58,6 +64,7 @@ pub const fn accepted_fw_versions(abi: GspAbiVersion) -> &'static [&'static str]
     match abi {
         GspAbiVersion::R580 => &[EXPECTED_FW_VERSION],
         GspAbiVersion::R620 => &[EXPECTED_FW_VERSION_620, EXPECTED_FW_VERSION_620_73],
+        GspAbiVersion::R595 => &[EXPECTED_FW_VERSION_595],
     }
 }
 
@@ -66,6 +73,7 @@ pub const fn expected_fw_version(abi: GspAbiVersion) -> &'static str {
     match abi {
         GspAbiVersion::R580 => EXPECTED_FW_VERSION,
         GspAbiVersion::R620 => EXPECTED_FW_VERSION_620,
+        GspAbiVersion::R595 => EXPECTED_FW_VERSION_595,
     }
 }
 
@@ -88,6 +96,12 @@ pub const fn firmware_filename_for_abi(
             GspAbiVersion::R620,
         ) => Some("nvidia/620.70.06/gsp_tu10x.bin"),
         (
+            GspFirmwareChipFamily::Tu10x
+            | GspFirmwareChipFamily::Tu11x
+            | GspFirmwareChipFamily::Ga100,
+            GspAbiVersion::R595,
+        ) => Some("nvidia/595.99.02/gsp_tu10x.bin"),
+        (
             GspFirmwareChipFamily::Ga10x
             | GspFirmwareChipFamily::Ad10x
             | GspFirmwareChipFamily::Gh100
@@ -107,6 +121,16 @@ pub const fn firmware_filename_for_abi(
             | GspFirmwareChipFamily::Gb20y,
             GspAbiVersion::R620,
         ) => Some("nvidia/620.70.06/gsp_ga10x.bin"),
+        (
+            GspFirmwareChipFamily::Ga10x
+            | GspFirmwareChipFamily::Ad10x
+            | GspFirmwareChipFamily::Gh100
+            | GspFirmwareChipFamily::Gb10x
+            | GspFirmwareChipFamily::Gb20x
+            | GspFirmwareChipFamily::Gb10y
+            | GspFirmwareChipFamily::Gb20y,
+            GspAbiVersion::R595,
+        ) => Some("nvidia/595.99.02/gsp_ga10x.bin"),
         (GspFirmwareChipFamily::Null, _) => None,
     }
 }
@@ -130,6 +154,12 @@ pub const fn firmware_filename_cstr_for_abi(
             GspAbiVersion::R620,
         ) => Some(b"nvidia/620.70.06/gsp_tu10x.bin\0"),
         (
+            GspFirmwareChipFamily::Tu10x
+            | GspFirmwareChipFamily::Tu11x
+            | GspFirmwareChipFamily::Ga100,
+            GspAbiVersion::R595,
+        ) => Some(b"nvidia/595.99.02/gsp_tu10x.bin\0"),
+        (
             GspFirmwareChipFamily::Ga10x
             | GspFirmwareChipFamily::Ad10x
             | GspFirmwareChipFamily::Gh100
@@ -149,6 +179,16 @@ pub const fn firmware_filename_cstr_for_abi(
             | GspFirmwareChipFamily::Gb20y,
             GspAbiVersion::R620,
         ) => Some(b"nvidia/620.70.06/gsp_ga10x.bin\0"),
+        (
+            GspFirmwareChipFamily::Ga10x
+            | GspFirmwareChipFamily::Ad10x
+            | GspFirmwareChipFamily::Gh100
+            | GspFirmwareChipFamily::Gb10x
+            | GspFirmwareChipFamily::Gb20x
+            | GspFirmwareChipFamily::Gb10y
+            | GspFirmwareChipFamily::Gb20y,
+            GspAbiVersion::R595,
+        ) => Some(b"nvidia/595.99.02/gsp_ga10x.bin\0"),
         (GspFirmwareChipFamily::Null, _) => None,
     }
 }
@@ -177,6 +217,12 @@ pub const fn firmware_filename_for_release(
             | GspFirmwareChipFamily::Ga100,
             GspFwRelease::V620_73_04,
         ) => Some("nvidia/620.73.04/gsp_tu10x.bin"),
+        (
+            GspFirmwareChipFamily::Tu10x
+            | GspFirmwareChipFamily::Tu11x
+            | GspFirmwareChipFamily::Ga100,
+            GspFwRelease::V595_99_02,
+        ) => Some("nvidia/595.99.02/gsp_tu10x.bin"),
         (
             GspFirmwareChipFamily::Ga10x
             | GspFirmwareChipFamily::Ad10x
@@ -207,6 +253,16 @@ pub const fn firmware_filename_for_release(
             | GspFirmwareChipFamily::Gb20y,
             GspFwRelease::V620_73_04,
         ) => Some("nvidia/620.73.04/gsp_ga10x.bin"),
+        (
+            GspFirmwareChipFamily::Ga10x
+            | GspFirmwareChipFamily::Ad10x
+            | GspFirmwareChipFamily::Gh100
+            | GspFirmwareChipFamily::Gb10x
+            | GspFirmwareChipFamily::Gb20x
+            | GspFirmwareChipFamily::Gb10y
+            | GspFirmwareChipFamily::Gb20y,
+            GspFwRelease::V595_99_02,
+        ) => Some("nvidia/595.99.02/gsp_ga10x.bin"),
         (GspFirmwareChipFamily::Null, _) => None,
     }
 }
@@ -235,6 +291,12 @@ pub const fn firmware_filename_cstr_for_release(
             | GspFirmwareChipFamily::Ga100,
             GspFwRelease::V620_73_04,
         ) => Some(b"nvidia/620.73.04/gsp_tu10x.bin\0"),
+        (
+            GspFirmwareChipFamily::Tu10x
+            | GspFirmwareChipFamily::Tu11x
+            | GspFirmwareChipFamily::Ga100,
+            GspFwRelease::V595_99_02,
+        ) => Some(b"nvidia/595.99.02/gsp_tu10x.bin\0"),
         (
             GspFirmwareChipFamily::Ga10x
             | GspFirmwareChipFamily::Ad10x
@@ -265,6 +327,16 @@ pub const fn firmware_filename_cstr_for_release(
             | GspFirmwareChipFamily::Gb20y,
             GspFwRelease::V620_73_04,
         ) => Some(b"nvidia/620.73.04/gsp_ga10x.bin\0"),
+        (
+            GspFirmwareChipFamily::Ga10x
+            | GspFirmwareChipFamily::Ad10x
+            | GspFirmwareChipFamily::Gh100
+            | GspFirmwareChipFamily::Gb10x
+            | GspFirmwareChipFamily::Gb20x
+            | GspFirmwareChipFamily::Gb10y
+            | GspFirmwareChipFamily::Gb20y,
+            GspFwRelease::V595_99_02,
+        ) => Some(b"nvidia/595.99.02/gsp_ga10x.bin\0"),
         (GspFirmwareChipFamily::Null, _) => None,
     }
 }
@@ -492,6 +564,12 @@ pub const fn signature_section_name(
         (ArchFamily::Ada, _, false) => Some(".fwsignature_ad10x"),
         (ArchFamily::Hopper, _, false) => Some(".fwsignature_gh100"),
         (ArchFamily::Hopper, _, true) => Some(".fwsignature_cc_gh100"),
+        // `nv_firmware_get_chip_family`: GB10B is gb10y, GB20B and later are gb20y; the
+        // containers carry no CC signature for the Y families.
+        (ArchFamily::Blackwell1, 0xb, false) => Some(".fwsignature_gb10y"),
+        (ArchFamily::Blackwell1, 0xb, true) => None,
+        (ArchFamily::Blackwell2, 0xb.., false) => Some(".fwsignature_gb20y"),
+        (ArchFamily::Blackwell2, 0xb.., true) => None,
         (ArchFamily::Blackwell1, _, false) => Some(".fwsignature_gb10x"),
         (ArchFamily::Blackwell1, _, true) => Some(".fwsignature_cc_gb10x"),
         (ArchFamily::Blackwell2 | ArchFamily::Rubin, _, false) => Some(".fwsignature_gb20x"),
@@ -565,7 +643,7 @@ mod tests {
     }
 
     /// Opt-in check against a real container on disk, e.g.
-    /// `NV_RS_GSP_CONTAINER=/lib/firmware/nvidia/620.73.04/gsp_ga10x.bin`. Skipped when unset.
+    /// `NV_RS_GSP_CONTAINER=/lib/firmware/nvidia/595.99.02/gsp_ga10x.bin`. Skipped when unset.
     #[test]
     fn real_container_parses_and_sizes() {
         use super::{accepted_fw_versions, GspAbiVersion};
@@ -578,14 +656,17 @@ mod tests {
         let raw = fw.fwversion().expect("fwversion section");
         let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
         let version = core::str::from_utf8(&raw[..end]).expect("utf8 fwversion");
-        assert!(
-            fw.validate_version_any(accepted_fw_versions(GspAbiVersion::R620)),
-            "{version} is not an R620 release"
-        );
-        assert!(
-            !fw.validate_version_any(accepted_fw_versions(GspAbiVersion::R580)),
-            "{version} must not be loadable under R580"
-        );
+        // A real container must belong to exactly one ABI: loading it under any other
+        // would frame or number RPCs wrongly.
+        let owners: Vec<GspAbiVersion> = [
+            GspAbiVersion::R580,
+            GspAbiVersion::R595,
+            GspAbiVersion::R620,
+        ]
+        .into_iter()
+        .filter(|&abi| fw.validate_version_any(accepted_fw_versions(abi)))
+        .collect();
+        assert_eq!(owners.len(), 1, "{version} is accepted by {owners:?}");
         let image = fw.fwimage().expect("fwimage section");
         let layout = GspRadix3Layout::compute(image.len() as u64).expect("radix3 sizing");
         std::eprintln!(
@@ -594,6 +675,82 @@ mod tests {
             layout.total_bytes(),
             fw.section_count()
         );
+    }
+
+    #[test]
+    fn blackwell_y_families_use_their_own_signature() {
+        use super::signature_section_name;
+        let gb202 = profile_for(0x1b, 0x2).unwrap();
+        assert_eq!(
+            signature_section_name(&gb202, false),
+            Some(".fwsignature_gb20x")
+        );
+        for imp in [0xb, 0xc] {
+            let y = ChipProfile {
+                boot42_impl: imp,
+                gsp_supported: true,
+                ..gb202
+            };
+            assert_eq!(
+                signature_section_name(&y, false),
+                Some(".fwsignature_gb20y")
+            );
+            assert_eq!(signature_section_name(&y, true), None);
+        }
+        let gb100 = profile_for(0x1a, 0x0).unwrap();
+        let gb10b = ChipProfile {
+            boot42_impl: 0xb,
+            gsp_supported: true,
+            ..gb100
+        };
+        assert_eq!(
+            signature_section_name(&gb10b, false),
+            Some(".fwsignature_gb10y")
+        );
+        assert_eq!(
+            signature_section_name(&gb100, false),
+            Some(".fwsignature_gb10x")
+        );
+    }
+
+    #[test]
+    fn r595_sessions_load_only_595_99_02() {
+        use super::{
+            accepted_fw_versions, expected_fw_version, firmware_filename_cstr_for_abi,
+            firmware_filename_for_abi, firmware_filename_for_release, releases_for_abi,
+            GspAbiVersion, GspFirmwareChipFamily, GspFwRelease, EXPECTED_FW_VERSION_595,
+        };
+        assert_eq!(
+            releases_for_abi(GspAbiVersion::R595),
+            &[GspFwRelease::V595_99_02]
+        );
+        assert_eq!(accepted_fw_versions(GspAbiVersion::R595), &["595.99.02"]);
+        assert_eq!(
+            expected_fw_version(GspAbiVersion::R595),
+            EXPECTED_FW_VERSION_595
+        );
+        assert_eq!(GspFwRelease::V595_99_02.dir(), "595.99.02");
+        // GB202 (RTX PRO 6000 Blackwell) loads the container its stock 595 install ships.
+        assert_eq!(
+            firmware_filename_for_abi(GspFirmwareChipFamily::Gb20x, GspAbiVersion::R595),
+            Some("nvidia/595.99.02/gsp_ga10x.bin")
+        );
+        assert_eq!(
+            firmware_filename_cstr_for_abi(GspFirmwareChipFamily::Gb20x, GspAbiVersion::R595),
+            Some(&b"nvidia/595.99.02/gsp_ga10x.bin\0"[..])
+        );
+        assert_eq!(
+            firmware_filename_for_abi(GspFirmwareChipFamily::Tu10x, GspAbiVersion::R595),
+            Some("nvidia/595.99.02/gsp_tu10x.bin")
+        );
+        assert_eq!(
+            firmware_filename_for_release(GspFirmwareChipFamily::Gb20x, GspFwRelease::V595_99_02),
+            Some("nvidia/595.99.02/gsp_ga10x.bin")
+        );
+        // No release is shared between ABIs.
+        for other in [GspAbiVersion::R580, GspAbiVersion::R620] {
+            assert!(!accepted_fw_versions(other).contains(&EXPECTED_FW_VERSION_595));
+        }
     }
 
     #[test]

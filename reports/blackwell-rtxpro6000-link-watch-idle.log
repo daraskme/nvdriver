@@ -1,0 +1,72 @@
+LINK t=0.00 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=0.05 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=0.10 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=0.46 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=0.88 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=1.18 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=1.49 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=1.79 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+BW {"t": 1.05, "h2d_gbps": 3.07}
+LINK t=2.10 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=2.45 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=2.75 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+BW {"t": 2.15, "h2d_gbps": 2.91}
+LINK t=3.06 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=3.36 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=3.66 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=3.96 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+BW {"t": 3.39, "h2d_gbps": 3.47}
+LINK t=4.27 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=4.57 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=4.87 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=5.17 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+BW {"t": 4.62, "h2d_gbps": 3.51}
+LINK t=5.47 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=5.77 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=6.07 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=6.37 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+BW {"t": 5.84, "h2d_gbps": 3.50}
+LINK t=6.67 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=6.97 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=7.28 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=7.58 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+BW {"t": 7.10, "h2d_gbps": 3.40}
+LINK t=7.88 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=8.18 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=8.49 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=8.79 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=9.09 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+BW {"t": 8.33, "h2d_gbps": 3.50}
+LINK t=9.39 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=9.69 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=10.00 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=10.30 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+BW {"t": 9.56, "h2d_gbps": 3.49}
+LINK t=10.61 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=10.92 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=11.22 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=11.52 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+BW {"t": 10.80, "h2d_gbps": 3.47}
+LINK t=11.82 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=12.13 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=12.43 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=12.73 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+BW {"t": 12.03, "h2d_gbps": 3.49}
+LINK t=13.04 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=13.34 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=13.65 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=13.95 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+BW {"t": 13.28, "h2d_gbps": 3.44}
+LINK t=14.25 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=14.56 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=14.87 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=15.18 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+BW {"t": 14.53, "h2d_gbps": 3.42}
+LINK t=15.49 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=15.80 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=16.11 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=16.44 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=16.73 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+LINK t=17.03 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16
+BW_EXIT 0
+LINK t=17.34 gpu=2.5 GT/s PCIe x16 rootport=2.5 GT/s PCIe x16 smi=1,1,5,16

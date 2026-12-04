@@ -1,0 +1,17 @@
+{
+  "device": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", "cc": "12.0", "sms": 188, "cuda_driver_api": 13020,
+  "vram_total_gib": 94.97, "vram_free_gib_at_start": 89.77,
+  "cuinit_ms": 36.458, "primary_ctx_and_ptx_jit_ms": 590.715,
+  "launch_sync_roundtrip_us_spin": {"median": 5.00, "p99": 6.47},
+  "launch_sync_roundtrip_us_yield": {"median": 6.74, "p99": 56.89},
+  "launch_sync_roundtrip_us_blocking_sync": {"median": 27.75, "p99": 1039.41},
+  "eager_launch_submit_us_per_kernel": 5.959, "eager_launch_drain_us_per_kernel": 6.545,
+  "graph64_instantiate_us": 674.6, "graph64_replay_sync_us": {"median": 140.00, "p99": 1128.51},
+  "launch_event_sync_us_median": 5.74,
+  "memalloc_1gib_us_median": 1894.3, "memfree_1gib_us_median": 614.9, "memalloc_4gib_us": 1751.5,
+  "pinned_alloc_1gib_ms": 475.62, "h2d_pinned_gbps": 4.20, "d2h_pinned_gbps": 6.70,
+  "h2d_pageable_gbps": 4.01, "host_register_1gib_ms": 89.94, "host_unregister_1gib_ms": 24.14, "h2d_registered_gbps": 6.79,
+  "vmm_granularity_kib": 2048, "vmm_create_map_access_us_per_2mib": 236.31, "vmm_unmap_release_us_per_2mib": 65.56,
+  "vram_d2d_copy_gbps": 1078.2, "vram_stream_read_4gib_gbps": 1637.4,
+  "quick": false, "passed": true
+}

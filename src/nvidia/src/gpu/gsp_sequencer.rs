@@ -127,6 +127,42 @@ pub trait SequencerHost: RegisterIo {
     fn delay_us(&mut self, us: u32);
     fn store_reg(&mut self, index: u32, value: u32) -> Result<(), NvStatus>;
     fn core_op(&mut self, op: u32) -> Result<(), NvStatus>;
+    /// Monotonic time in microseconds, when the host has a clock. Waits that know it use
+    /// wall-clock deadlines (as stock's `gpuSetTimeout` does); without it they count polls.
+    fn now_us(&mut self) -> Option<u64> {
+        None
+    }
+}
+
+/// A wait budget: wall-clock when the host has a clock, otherwise a count of polls.
+#[derive(Clone, Copy, Debug)]
+pub struct Deadline {
+    end_us: Option<u64>,
+    polls_left: u32,
+}
+
+impl Deadline {
+    /// `budget_us` of wall time, or `polls` checks when the host has no clock.
+    pub fn new(host: &mut impl SequencerHost, budget_us: u64, polls: u32) -> Self {
+        Self {
+            end_us: host.now_us().map(|t| t.saturating_add(budget_us)),
+            polls_left: polls.max(1),
+        }
+    }
+    /// Spends one check; `true` once the budget is gone. A clock-backed deadline ignores
+    /// the poll count, so neither event storms nor slow MMIO shorten or stretch it.
+    pub fn expired(&mut self, host: &mut impl SequencerHost) -> bool {
+        match self.end_us {
+            Some(end) => host.now_us().is_none_or(|t| t >= end),
+            None => {
+                if self.polls_left == 0 {
+                    return true;
+                }
+                self.polls_left -= 1;
+                false
+            }
+        }
+    }
 }
 
 /// Executes one decoded sequencer command matching `_nv041260rm` (`kgspRunCpuSequencer`).

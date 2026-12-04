@@ -2,6 +2,7 @@
 # The handoff's full validation list. Prints one PASS/FAIL line per step; logs go
 # to target/validate-logs/. Exit status is nonzero if any step failed.
 cd "$(dirname "$0")/.." || exit 2
+export LC_ALL=C  # tools parse binutils/cargo output; localized messages break the regexes
 export PATH=$HOME/.cargo/bin:$HOME/.codex/packages/standalone/releases/0.169.0-x86_64-unknown-linux-musl/codex-path:$PATH
 LOGS=target/validate-logs; mkdir -p "$LOGS"; rc=0
 step() { n=$1; shift; if "$@" >"$LOGS/$n.log" 2>&1; then echo "PASS $n"; else echo "FAIL $n (see $LOGS/$n.log)"; rc=1; fi; }

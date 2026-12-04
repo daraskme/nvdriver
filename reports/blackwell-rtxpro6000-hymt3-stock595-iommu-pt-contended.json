@@ -1,0 +1,73 @@
+{
+ "note": "Hy-MT3 INT8, ctx 16384, 1 slot, stock 595.99.02, iommu=pt, 2026-12-02T04:25:28Z",
+ "load": {
+  "load_s": 13.4,
+  "process_start_to_health_s": 14.645494881
+ },
+ "short_prompt_decode256": {
+  "prompt_tokens": 56,
+  "completion_tokens": [
+   97,
+   97,
+   97
+  ],
+  "decode_tok_s": [
+   247.1,
+   244.1,
+   255.7
+  ]
+ },
+ "long_prompt_2k_decode128": {
+  "prompt_tokens": 1850,
+  "completion_tokens": [
+   128,
+   128,
+   128
+  ],
+  "decode_tok_s": [
+   134.2,
+   222.1,
+   221.8
+  ]
+ },
+ "prefill_1858tok": [
+  [
+   1858,
+   null,
+   0.0922,
+   20136.0
+  ],
+  [
+   1858,
+   null,
+   0.0917,
+   20249.0
+  ],
+  [
+   1858,
+   null,
+   0.0958,
+   19383.0
+  ]
+ ],
+ "prefill_7378tok": [
+  [
+   7378,
+   null,
+   0.5885,
+   12534.0
+  ],
+  [
+   7378,
+   null,
+   0.4075,
+   18101.0
+  ],
+  [
+   7378,
+   null,
+   0.4352,
+   16950.0
+  ]
+ ]
+}

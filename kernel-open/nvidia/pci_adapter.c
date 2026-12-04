@@ -12,6 +12,8 @@
 #include <linux/io.h>
 #include <linux/slab.h>
 #include <linux/mutex.h>
+#include <linux/delay.h>
+#include <linux/ktime.h>
 #include <linux/spinlock.h>
 #include <linux/kref.h>
 #include <linux/dma-mapping.h>
@@ -280,8 +282,50 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
     if (!p) return -EINVAL;
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p)) error = -ENODEV;
-    else if (enable) pci_set_master(p->pdev);
-    else pci_clear_master(p->pdev);
+    else {
+        u16 cmd = 0;
+        if (enable) pci_set_master(p->pdev);
+        else pci_clear_master(p->pdev);
+        /* Read the command register back: success means the device now reports the
+         * requested Bus Master Enable state (a dead device reads all ones). */
+        if (pci_read_config_word(p->pdev, PCI_COMMAND, &cmd) || cmd == 0xffff ||
+            !!(cmd & PCI_COMMAND_MASTER) != !!enable)
+            error = -EIO;
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+/* After Bus Master Enable was cleared: wait until the GB20x function reports no
+ * outstanding non-posted requests (Device Status Transactions Pending, the fixed
+ * NV_EP_PCFG_GPU_DEVICE_CONTROL_STATUS dword at 0x68, bit 21). Posted writes it issued
+ * earlier are already ordered ahead of the BME readback's completion (a completion may not
+ * pass a posted request). 0 when idle, -EBUSY when still pending after `timeout_us`,
+ * -EIO for an unreadable or dead function. */
+int nv_rs_pci_wait_no_pending(struct nv_rs_pci *p, u32 timeout_us)
+{
+    u32 v = 0;
+    int error = -EBUSY;
+    /* Monotonic deadline: idle must be observed by expiry (a clear seen later fails). */
+    u64 deadline = ktime_get_ns() + (u64)timeout_us * NSEC_PER_USEC;
+    if (!p) return -EINVAL;
+    mutex_lock(&p->access);
+    for (;;) {
+        u64 sampled;
+        if (nv_rs_pci_is_removed(p) || pci_read_config_dword(p->pdev, 0x68, &v) ||
+            v == 0xffffffff) {
+            error = -EIO;
+            break;
+        }
+        /* After the read: a clear that only arrived past the deadline does not count. */
+        sampled = ktime_get_ns();
+        if (!(v & (1u << 21))) {
+            error = sampled <= deadline ? 0 : -EBUSY;
+            break;
+        }
+        if (ktime_get_ns() > deadline)
+            break;
+        usleep_range(10, 20);
+    }
     mutex_unlock(&p->access);
     return error;
 }
@@ -578,3 +622,83 @@ void nv_rs_pci_pmu_dmem_unlock(struct nv_rs_pci *p, unsigned long flags)
 {
     raw_spin_unlock_irqrestore(&p->pmu_dmem_irq, flags);
 }
+
+#if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_PCI_TEST_EDU)
+/* PCI facts _kgspPrepareSystemInfo reads at attach time (GSP_SET_SYSTEM_INFO, R595).
+ * Layout mirrors `HostPciInfoFfi` in src/nvidia/kernel/gsp_bringup.rs. */
+struct nv_rs_host_pci_info {
+    u64 bar0, bar1, bar2;
+    u64 max_user_va, page_size;
+    u32 domain, link_cap, device_caps2;
+    u16 vendor, device, subsystem_vendor, subsystem_device;
+    u8 bus, slot, revision, bar0_is_64bit, flr_supported, is_primary, kvm_guest, pad;
+};
+#include <linux/vgaarb.h>
+#ifdef CONFIG_X86
+#include <asm/hypervisor.h>
+#endif
+int nv_rs_pci_host_info(struct nv_rs_pci *p, struct nv_rs_host_pci_info *out)
+{
+    struct pci_dev *d;
+    u32 v = 0;
+    if (!p || !out) return -EINVAL;
+    if (nv_rs_pci_is_removed(p)) return -ENODEV;
+    d = p->pdev;
+    memset(out, 0, sizeof(*out));
+    /* nv->bars[NV_GPU_BAR_INDEX_{REGS,FB,IMEM}].cpu_address as nv_pci_probe fills them:
+     * REGS is the first valid memory BAR; FB and IMEM are the following valid memory BARs
+     * from OS BAR 1 on (a 64-bit BAR's upper half is empty, hence invalid, and skipped;
+     * I/O BARs are skipped). NV_PCI_RESOURCE_VALID: non-zero start and size. */
+    {
+        u64 *dst[3] = { &out->bar0, &out->bar1, &out->bar2 };
+        unsigned int i, j = 0;
+#define NV_RS_BAR_OK(n) (pci_resource_start(d, n) != 0 && pci_resource_len(d, n) != 0 && \
+                         (pci_resource_flags(d, n) & PCI_BASE_ADDRESS_SPACE) == \
+                             PCI_BASE_ADDRESS_SPACE_MEMORY)
+        for (i = 0; i < PCI_STD_NUM_BARS; i++) {
+            if (NV_RS_BAR_OK(i)) {
+                out->bar0 = pci_resource_start(d, i);
+                break;
+            }
+        }
+        for (i = 0, j = 0; i < PCI_STD_NUM_BARS && j < 3; i++) {
+            if (j == 0) { j++; continue; } /* REGS slot, as in nv_pci_probe */
+            if (NV_RS_BAR_OK(i))
+                *dst[j++] = pci_resource_start(d, i);
+        }
+#undef NV_RS_BAR_OK
+    }
+    out->bar0_is_64bit = !!(pci_resource_flags(d, 0) & PCI_BASE_ADDRESS_MEM_TYPE_64);
+    out->max_user_va = TASK_SIZE;
+    out->page_size = PAGE_SIZE;
+    out->domain = pci_domain_nr(d->bus);
+    out->bus = d->bus->number;
+    out->slot = PCI_SLOT(d->devfn);
+    out->vendor = d->vendor;
+    out->device = d->device;
+    out->subsystem_vendor = d->subsystem_vendor;
+    out->subsystem_device = d->subsystem_device;
+    out->revision = d->revision;
+    /* GB20x NV_EP_PCFG_GPU_* at the GPU's fixed config offsets, read the way stock does
+     * (GPU_BUS_CFG_RD32 at the register address, no capability walk): a VFIO guest on the
+     * q35 root bus does not link the PCIe capability into the chain (attempt 2 / oracle). */
+    if (pci_read_config_dword(d, 0x6c, &v) == 0) out->link_cap = v;       /* LINK_CAPABILITIES */
+    v = 0;
+    if (pci_read_config_dword(d, 0x84, &v) == 0) out->device_caps2 = v;   /* DEVICE_CAPABILITIES_2 */
+    v = 0;
+    /* kbifCacheFlrSupport_GH100: DEVICE_CAPABILITIES (0x64) bit 28. */
+    if (pci_read_config_dword(d, 0x64, &v) == 0)
+        out->flr_supported = !!(v & (1u << 28));
+    out->is_primary = (vga_default_device() == d);
+#ifdef CONFIG_X86
+    out->kvm_guest = hypervisor_is_type(X86_HYPER_KVM);
+#endif
+    return 0;
+}
+#else
+int nv_rs_pci_host_info(struct nv_rs_pci *p, struct nv_rs_host_pci_info *out)
+{
+    (void)p; (void)out;
+    return -ENODEV;
+}
+#endif

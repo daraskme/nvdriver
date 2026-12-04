@@ -1,0 +1,16 @@
+{
+  "note": "QUICK run on stock 595.99.02, 2026-12-02. CONTENDED: another process was using the GPU at 100% / 41 GB during the run. Not a baseline; kept only to show the tool works.",
+  "device": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", "cc": "12.0", "sms": 188, "cuda_driver_api": 13020,
+  "cuinit_ms": 13.157, "primary_ctx_and_ptx_jit_ms": 307.997,
+  "launch_sync_roundtrip_us_spin": {"median": 4.79, "p99": 2479.06},
+  "launch_sync_roundtrip_us_yield": {"median": 5.24, "p99": 2478.75},
+  "launch_sync_roundtrip_us_blocking_sync": {"median": 2279.98, "p99": 2508.94},
+  "eager_launch_submit_us_per_kernel": 1.786, "eager_launch_drain_us_per_kernel": 2.406,
+  "graph64_instantiate_us": 1356.0, "graph64_replay_sync_us": {"median": 28.86, "p99": 2496.08},
+  "launch_event_sync_us_median": 4.45,
+  "memalloc_1gib_us_median": 1695.9, "memfree_1gib_us_median": 351.3, "memalloc_4gib_us": 1715.3,
+  "pinned_alloc_1gib_ms": 216.15, "h2d_pinned_gbps": 16.24, "d2h_pinned_gbps": 16.38,
+  "h2d_pageable_gbps": 8.88, "host_register_1gib_ms": 55.25, "host_unregister_1gib_ms": 12.37, "h2d_registered_gbps": 15.82,
+  "vmm_granularity_kib": 2048, "vmm_create_map_access_us_per_2mib": 26.61, "vmm_unmap_release_us_per_2mib": 29.91,
+  "vram_d2d_copy_gbps": 1454.8, "vram_stream_read_4gib_gbps": 1560.7
+}

@@ -260,16 +260,17 @@ module_param_named(NVreg_ForceP2P, force_p2p, uint, 0444);
  * GSP-RM wire protocol ABI version for Turing-Blackwell-Rubin GPUs:
  *   620 (default) = 620.70.06 MCTP+NVDM+GMCAPI framing & firmware paths
  *   580           = 580.178.04 legacy 0x30 XOR-checksum framing & firmware paths
+ *   595           = 595.99.02 legacy framing, 595 RPC numbering & firmware paths
  */
 static unsigned int gsp_abi = 620;
 module_param(gsp_abi, uint, 0444);
 MODULE_PARM_DESC(gsp_abi,
-                 "GSP-RM wire protocol ABI for Turing-Blackwell-Rubin (620=620.70.06/620.73.04 MCTP+NVDM default, 580=580.178.04); independent of driver_version");
+                 "GSP-RM wire protocol ABI for Turing-Blackwell-Rubin (620=620.70.06/620.73.04 MCTP+NVDM default, 595=595.99.02, 580=580.178.04); independent of driver_version");
 
 static char *driver_version = "580.178.04";
 module_param(driver_version, charp, 0444);
 MODULE_PARM_DESC(driver_version,
-                 "Reported NVIDIA userspace driver version string for NVML/libcuda matching (default 580.178.04, independent of gsp_abi; set e.g. 620.73.04 on 620 userspace hosts)");
+                 "Reported NVIDIA userspace driver version string for NVML/libcuda matching (default 580.178.04, independent of gsp_abi; set e.g. 620.73.04 or 595.99.02 to match the installed userspace)");
 
 static DEFINE_MUTEX(nv_rs_sysmem_pool_lock);
 static LIST_HEAD(nv_rs_sysmem_pool);
@@ -1881,7 +1882,7 @@ int nv_rs_rmapi_node_init(void)
         }
         nv_rs_rmapi_set_force_p2p(state, force_p2p);
         if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
-            pr_warn("nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n",
+            pr_warn("nvidia_rs: gsp_abi=%u is not 580, 595 or 620, keeping the default GSP-RM ABI\n",
                     gsp_abi);
         if (driver_version && *driver_version)
             nv_rs_rmapi_set_driver_version(driver_version, strlen(driver_version));
