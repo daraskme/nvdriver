@@ -478,17 +478,22 @@ def score(log: Path, rc_file: Path) -> int:
         if not (len(ces) == 1 and len(rb3) == 1 and len(re3) == 1 and passes and
                 ces[0] < rb3[0] < re3[0] < passes[0]):
             problems.append("current-format log not ordered CONFIG_END < REPLAY < PASS")
+    man_missing = False
     try:
         man_text = man.read_bytes().decode("ascii")
+    except FileNotFoundError:
+        man_text, man_missing = None, True
     except (OSError, UnicodeDecodeError):
+        # Present but unreadable or not text: invalid evidence, never "absent" (round 45).
         man_text = None
+        problems.append("run manifest present but unreadable")
     if man_text is not None:
         want = dict(l.split("=", 1) for l in man_text.split() if "=" in l)
         if want.get("log_sha256") != hashlib.sha256(raw_bytes).hexdigest() or want.get("rc") != rc:
             problems.append("manifest does not match this log and exit status")
     elif current:
         problems.append("current-format log without a readable run manifest")
-    elif rc_mtime is None or log_mtime is None or rc_mtime < log_mtime:
+    elif man_missing and (rc_mtime is None or log_mtime is None or rc_mtime < log_mtime):
         problems.append("QEMU exit status missing or older than the serial log (no manifest)")
     legacy = hashlib.sha256(norm.encode()).hexdigest() == LEGACY_ATTEMPT4_SHA256
     if not digests and not legacy:

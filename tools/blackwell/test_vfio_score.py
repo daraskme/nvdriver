@@ -305,6 +305,7 @@ def main() -> int:
             boundary_case(base, stage2_before=False), "FAIL", "0", None, "level=2"),
         "current: manifest is not text": (
             boundary_case(base, stage2_before=False), "FAIL", "0", "\udcff"),
+        "legacy: undecodable manifest is not 'absent'": (base, "FAIL", "0", "\udcff"),
     }
     bad = 0
     for name, case in cases.items():

@@ -123,9 +123,10 @@ while on vfio-pci, then rebind to `nvidia` and `snd_hda_intel` and check `nvidia
 
 ## What this does not yet cover (the driver is not complete)
 
-- **Bring-up levels 2–8 on GB202 R595,** and the live R595 session (level ≥ 9). The live session
-  is gated off: the forwarding layer, session lock and teardown need finishing, and so does the
-  flush-pair handover for it (Codex round 28, S6).
+- **The live R595 session (level 9).** On GSP GPUs, `bringup` 1–8 all mean "boot GSP-RM, then
+  unload it" (`adapter_start.rs`: only 0, 1–8 and 9 differ), so attempt 4 covers the whole boot
+  ladder. The live session is gated off: the forwarding layer, session lock and teardown need
+  finishing, and so does the flush-pair handover for it (Codex round 28, S6).
 - **Bare-metal parity:**
   - real ACPI data;
   - chipset tables;
