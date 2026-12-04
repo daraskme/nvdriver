@@ -1728,7 +1728,12 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                 } else {
                     unsafe { nv_rs_bringup_level() }
                 };
-                return crate::gsp_bringup::boot_gsp_rm(&lease, boot_id, level);
+                let booted = crate::gsp_bringup::boot_gsp_rm(&lease, boot_id, level);
+                // A kept live session parks this thread until the runtime owner stops it.
+                if booted.is_ok() && level >= 9 {
+                    crate::gsp_bringup::run_gsp_live_session(lease.pci_token());
+                }
+                return booted;
             }
             if let Some(legacy_profile) =
                 nv_rs_core::gpu::legacy_hal::chip::profile_for_pmc_boot(boot.boot0, boot.boot42)

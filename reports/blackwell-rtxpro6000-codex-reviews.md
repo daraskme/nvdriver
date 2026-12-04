@@ -329,3 +329,44 @@ sound, fix unsafe), 29 NO-GO, **30 GO** for the gate-on attempt 4 build.
 
 Attempt 4 build: module `f06c3e79…`, gate 1, audit passed (stack 1000), archive level 1,
 preflight READY; 29/29 non-live validation (1041 tests).
+
+## Rounds 31-45: attempt-4 PASS confirmation and the attempt scorer (2026-12-04)
+
+Round 31 confirmed the attempt-4 PASS (GSP-RM INIT_DONE 0, post-init RPCs, unload 0,
+HALTED) and qualified the root cause as strongly supported, not proven by a firmware trace.
+Rounds 31-45 then hardened teardown (verified BME clear + Transactions Pending drain before any
+DMA page is freed or retargeted, conditions stated as assumptions) and the attempt tooling:
+guest protocol 4 (single kernel-log snapshot, delimited replay, kernel-log boundary, final
+sweep with FINAL_OK, module digest), a runner bound to the READY preflight snapshot
+(`run_gb202_attempt.sh`, `-no-reboot`, run manifest), and a strict sequential scorer with 59
+regression fixtures (`test_vfio_score.py`). Round 45's last Low (corrupt manifest treated as
+absent) is fixed. The recorded attempt-4 capture still scores PASS under legacy rules.
+
+## Round 46: R595 live-session lifecycle (level 9, gated off)
+
+Raw: `codex-review-r595-round46.md`. Verdict: J1-J4 OPEN.
+
+| # | Finding | Status |
+|---|---|---|
+| M1 | Diagnostic open could park in another thread / double-take `rm_api` | **fixed**: only the GPU's runtime worker parks (`nv_rs_runtime_current_is_worker`); a non-worker open tears down a session it installed itself unless a parked worker owns it |
+| M10 | GSP park loop swallowed GR-reset/HSHUB requests | **fixed**: uses `nv_rs_runtime_park`, which completes them with -ENOSYS |
+| M2 | Last close (file / modeset) does not stop the worker; `freed > 0` heuristic | **open**: needs last-attachment tracking independent of object destruction (shared with GV100 runtime) |
+| M3 | Removal vs. delayed open can start a worker after stop | **open**: open admission pinning + drain before removal joins the worker |
+| M4 | Session/parking tables read outside the publication lock; GV100 deactivate with gpu_id 0 | **open**: one registry lock for exact-GPU reserve/withdraw; common lock for the parking table |
+| M5 | DMA exclusivity: stored `*mut LinuxDma` | **open**: replace the stored pointer with call-scoped disjoint borrows from the locked session |
+| M6/M7 | System suspend / runtime resume ordering with a parked worker | **open** (pre-existing runtime-owner PM design, also GV100) |
+| M8 | Modeset/UVM FFI mutate RM state under `rm_api`, ioctls under `nv_rs_rmapi_lock` | **open** (pre-existing; guard shared node access with the node mutex at the FFI boundary) |
+| M9 | Install should return an explicit handle; stage 4 after publication | **open** |
+
+Level 9 stays gated (`R595_LIVE_SESSION_ENABLED = false`) until M2-M9 and J5-J7/J9/J11 are done.
+
+## Round 47: M5/M9 and the interim J5 guard
+
+Raw: `codex-review-r595-round47.md`. Verdict: M9 closed, M5 open.
+
+| # | Finding | Status |
+|---|---|---|
+| M9 | Install result and stage-4 ordering | **closed**: `install_r595_session` returns whether it published; stage 4 only after publication; a failed publication parks and the open fails with -EBUSY |
+| M5 (call) | Stored DMA pointer | **fixed within a forwarded call**: the link's DMA pointer is derived from the locked session per call and cleared on every exit; nothing stores it between calls |
+| M5 (teardown) | GV100 deactivate calls teardown without the forwarding lock, and its wildcard lookup (GPU ID 0) can select an R595 session | **open**: teardown must use exact GPU identity (including 0) under the forwarding lock; keep the sole-session lookup for forwarding only |
+| J5 interim | `forward_escape(0, ..)` picked an arbitrary GPU | **guarded**: wildcard routing only with exactly one active session (single-GPU R580 unchanged); real per-object GPU routing still open |

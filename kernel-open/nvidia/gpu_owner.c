@@ -44,6 +44,8 @@ struct nv_rs_gpu_owner {
     u32 runtime_hshub_cfg[4];
     int runtime_hshub_rc;
     int runtime_error;
+    /* The runtime worker thread itself (set by that thread), so a park can be confined to it. */
+    struct task_struct *runtime_task;
 };
 static DEFINE_SPINLOCK(registry_lock);
 static DEFINE_MUTEX(rm_api);
@@ -173,7 +175,10 @@ u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci)
 static int runtime_kthread_fn(void *data)
 {
     struct nv_rs_gpu_owner *owner = data;
-    int err = nv_rs_gpu_first_open(&owner->key);
+    int err;
+    WRITE_ONCE(owner->runtime_task, current);
+    err = nv_rs_gpu_first_open(&owner->key);
+    WRITE_ONCE(owner->runtime_task, NULL);
     int i;
     if (!owner->runtime_parked) {
         owner->runtime_error = err ? err : -EIO;
@@ -236,6 +241,21 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
         return 2;
     nv_rs_rm_api_lock();
     return 0;
+}
+
+/* Whether the calling thread is this GPU's runtime worker: only that thread may park a live
+ * GSP-RM session (a diagnostic first-open on another thread must not, Codex round 46). */
+bool nv_rs_runtime_current_is_worker(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    return owner && READ_ONCE(owner->runtime_task) == current;
+}
+
+/* Whether this GPU's runtime worker is parked (it then owns any live session). */
+bool nv_rs_runtime_worker_parked(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    return owner && READ_ONCE(owner->runtime_parked) && !READ_ONCE(owner->runtime_stop_req);
 }
 
 void nv_rs_runtime_park(struct nv_rs_pci *pci)

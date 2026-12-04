@@ -447,6 +447,14 @@ static void nv_rs_rmapi_trim_page_pools_on_client_close(void)
 
 void *nv_rs_rmapi_kvzalloc(size_t size);
 void nv_rs_rmapi_kvfree(void *ptr);
+/* Serializes a live GSP-RM session's publication and withdrawal with the ioctls that
+ * forward through it: the session pool is read under nv_rs_rmapi_lock. Taken by the GPU's
+ * runtime first-open thread, which never holds it while waiting for anything; ioctl paths
+ * never take the RM API lock, so the order is rm_api -> nv_rs_rmapi_lock. */
+void nv_rs_rmapi_session_lock(void);
+void nv_rs_rmapi_session_unlock(void);
+void nv_rs_rmapi_session_lock(void) { mutex_lock(&nv_rs_rmapi_lock); }
+void nv_rs_rmapi_session_unlock(void) { mutex_unlock(&nv_rs_rmapi_lock); }
 
 void *nv_rs_rmapi_kvzalloc(size_t size)
 {

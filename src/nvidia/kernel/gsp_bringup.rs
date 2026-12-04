@@ -42,7 +42,7 @@ use nv_rs_core::{
             RM_CONTROL_HEADER_BYTES, RPC_HEADER_BYTES, UNLOADING_GUEST_DRIVER_V1_BYTES,
         },
         gsp_boot_args::{log_regions, LibosVersion, LIBOS_INIT_ARGS_BYTES},
-        gsp_boot_r595::{execute_gsp_boot_r595, R595BootDma},
+        gsp_boot_r595::R595BootDma,
         gsp_msgq::{GspRpcQueue, QueueMem, ELEMENT_BUF_BYTES},
         gsp_queues::SharedQueueLayout,
         gsp_sequencer::SequencerHost,
@@ -1399,7 +1399,10 @@ impl LiveGspSession {
     /// recovery latched), exactly as the boot path decides.
     #[inline(never)]
     fn teardown_r595(&mut self) {
+        // Withdraw the link before the DMA context it points into moves out of the slot
+        // (Codex round 10, J2): from here only the local `dma` is used.
         let link = self.engine.r595;
+        self.engine.r595 = R595Link::NONE;
         let ws = self.workspace;
         let Some(mut dma) = self.dma.take() else {
             return;
@@ -1577,6 +1580,12 @@ impl GspSessionPool {
 
     fn by_gpu_mut(&mut self, gpu_id: u32) -> Option<&mut LiveGspSession> {
         if gpu_id == 0 {
+            // "Any GPU" is only unambiguous with exactly one live session; forwarding an RM
+            // call to the wrong GPU is worse than not forwarding it (Codex round 10, J5, until
+            // calls are routed by the GPU that owns their objects).
+            if self.sessions.iter().filter(|s| s.active).count() != 1 {
+                return None;
+            }
             self.sessions.iter_mut().find(|s| s.active)
         } else {
             self.sessions
@@ -1822,9 +1831,51 @@ pub fn any_active_session() -> bool {
 #[inline(never)]
 pub fn teardown_gsp_rm(gpu_id: u32) {
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
+    // Callers that may run beside ioctl forwarding take `SessionPublishGuard` first
+    // (`run_gsp_live_session`); the GV100 deactivate path keeps its existing contract.
     if let Some(session) = pool.by_gpu_mut(gpu_id) {
         session.teardown();
     }
+}
+
+/// Keeps a live GSP-RM session (`bringup=9` / `runtime_engines=1`) for as long as the GPU's
+/// runtime owner runs (Codex round 10, J3/J4): the first-open thread parks the way the GV100
+/// runtime does, so the opening file succeeds instead of reading `-EIO`; a stop request (last
+/// close, PCI removal, suspend) wakes it, and the session is withdrawn and torn down under
+/// the forwarding lock. Returns when the session is gone.
+pub fn run_gsp_live_session(pci: *mut c_void) {
+    extern "C" {
+        fn nv_rs_runtime_park(pci: *mut c_void);
+        fn nv_rs_runtime_current_is_worker(pci: *mut c_void) -> bool;
+        fn nv_rs_runtime_worker_parked(pci: *mut c_void) -> bool;
+        fn nv_rs_rm_api_lock();
+        fn nv_rs_rm_api_unlock();
+    }
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    if !has_active_session(gpu_id) {
+        return;
+    }
+    // Only the GPU's runtime worker parks (Codex round 46). A first-open on any other thread
+    // (the diagnostic node) leaves a session a parked worker owns alone; one it installed
+    // itself has no owner to keep it, so it is torn down again, as before level 9 existed.
+    if !unsafe { nv_rs_runtime_current_is_worker(pci) } {
+        if !unsafe { nv_rs_runtime_worker_parked(pci) } {
+            let _publish = SessionPublishGuard::acquire();
+            teardown_gsp_rm(gpu_id);
+        }
+        return;
+    }
+    // `nv_rs_runtime_park` expects the RM API lock held: it drops it on the first park (so
+    // other GPUs can initialize), completes GV100-only GR-reset/HSHUB requests with -ENOSYS,
+    // and takes the lock back when stop is requested.
+    unsafe { nv_rs_rm_api_lock() };
+    unsafe { nv_rs_runtime_park(pci) };
+    {
+        // Lock order rm_api -> nv_rs_rmapi_lock, as everywhere else.
+        let _publish = SessionPublishGuard::acquire();
+        teardown_gsp_rm(gpu_id);
+    }
+    unsafe { nv_rs_rm_api_unlock() };
 }
 
 /// Tears down all live GSP-RM sessions (sending `UNLOADING_GUEST_DRIVER` on each) during shutdown.
@@ -1857,17 +1908,31 @@ pub fn forward_escape(
     if !session.active || session.pci.is_null() || session.workspace.is_null() {
         return None;
     }
-    let queue = match (
-        session.dma.as_mut(),
-        session.cmdq_dma.as_ref(),
-        session.msgq_dma.as_ref(),
-    ) {
-        (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma {
-            dma,
-            cmdq,
-            msgq,
-        }),
-        _ => None,
+    // An R595 session reaches its DMA context only through its link (one exclusive
+    // `&mut LinuxDma` per call, under `nv_rs_rmapi_lock`); the R580 page-ring queue is built
+    // only for R580 sessions, so the two never borrow the same context (Codex round 10, J2).
+    let r595 = !session.engine.r595.ws.is_null();
+    // R595: the link reaches the DMA context only for this call, through a pointer freshly
+    // derived from the locked session's own field (disjoint from `engine`), and cleared
+    // again below; nothing stores it between calls (Codex round 46, M5).
+    if r595 {
+        session.engine.r595.dma = session.dma.as_mut().map_or(ptr::null_mut(), |d| d as *mut _);
+    }
+    let queue = if r595 {
+        None
+    } else {
+        match (
+            session.dma.as_mut(),
+            session.cmdq_dma.as_ref(),
+            session.msgq_dma.as_ref(),
+        ) {
+            (Some(dma), Some(cmdq), Some(msgq)) => Some(GspQueueDma {
+                dma,
+                cmdq,
+                msgq,
+            }),
+            _ => None,
+        }
     };
     let mut host = GspPciHost {
         pci: session.pci,
@@ -2024,6 +2089,7 @@ pub fn forward_escape(
         }
         _ => None,
     };
+    session.engine.r595.dma = ptr::null_mut();
     status
 }
 
@@ -2376,6 +2442,26 @@ extern "C" {
     fn nv_rs_pci_host_info(pci: *mut core::ffi::c_void, out: *mut HostPciInfoFfi) -> i32;
     fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enabled: bool) -> i32;
     fn nv_rs_pci_wait_no_pending(pci: *mut core::ffi::c_void, timeout_us: u32) -> i32;
+    fn nv_rs_rmapi_session_lock();
+    fn nv_rs_rmapi_session_unlock();
+}
+
+/// Holds `nv_rs_rmapi_lock` (the lock RM ioctl forwarding reads the session pool under)
+/// while a live session is published or withdrawn (Codex round 10, J1). Only taken by the
+/// GPU's first-open thread, which never waits on anything while holding it.
+pub(crate) struct SessionPublishGuard;
+
+impl SessionPublishGuard {
+    pub(crate) fn acquire() -> Self {
+        unsafe { nv_rs_rmapi_session_lock() };
+        SessionPublishGuard
+    }
+}
+
+impl Drop for SessionPublishGuard {
+    fn drop(&mut self) {
+        unsafe { nv_rs_rmapi_session_unlock() };
+    }
 }
 
 /// Containment only: stops new requests from the function.
@@ -3022,7 +3108,6 @@ fn boot_gsp_rm_r595_phased(
         }
         if level >= 9 && R595_LIVE_SESSION_ENABLED && post_init.is_ok() {
             keep = Some(rpc);
-            unsafe { nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 4) }; // live session
             return Ok(());
         }
         // No live R595 session yet: unload right away (`kgspUnloadRm` →
@@ -3076,8 +3161,14 @@ fn boot_gsp_rm_r595_phased(
     // RPC; a GSP started under FSP COT cannot be falcon-reset, so `stop_gsp_engine` says
     // "not stopped" for Blackwell and the buffers are kept until a function-level reset.
     if let (Some(rpc), Ok(())) = (keep, &res) {
-        install_r595_session(gpu_id, pci, family, ws, dma, rpc, clock_boost);
-        return Ok(());
+        // Stage 4 only once the session is published (Codex round 46, M9); a session that
+        // could not be published was parked, so the open fails.
+        return if install_r595_session(gpu_id, pci, family, ws, dma, rpc, clock_boost) {
+            unsafe { nv_rs_bringup_note(pci, NOTE_GSP_STAGE, 4) }; // live session
+            Ok(())
+        } else {
+            Err(-16)
+        };
     }
     if res.is_ok() {
         *phase = R595Phase::Teardown;
@@ -3194,30 +3285,30 @@ fn install_r595_session(
     dma: LinuxDma,
     rpc: nv_rs_core::gpu::gsp_boot_r595::R595Rpc,
     clock_boost: bool,
-) {
+) -> bool {
+    // Published under the forwarding lock, with `active` set only once the slot is complete.
+    let _publish = SessionPublishGuard::acquire();
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     let Some(slot) = pool.sessions.iter_mut().find(|s| !s.active) else {
         // Unreachable: checked at entry. Never free memory a running GSP addresses.
         park_r595(gpu_id, ws, dma, true);
-        return;
+        return false;
     };
-    slot.active = true;
     slot.gpu_id = gpu_id;
     slot.pci = pci;
     slot.family = family;
     slot.engine = GspRpcEngine::new(RingIndices::new(GSP_RING_PAGES), GSP_RPC_POLL_ITERS);
     slot.workspace = ws.into_raw();
     slot.dma = Some(dma);
-    let dma_ptr: *mut LinuxDma = match slot.dma.as_mut() {
-        Some(d) => d,
-        None => ptr::null_mut(),
-    };
     slot.engine.r595 = R595Link {
         ws: slot.workspace,
-        dma: dma_ptr,
+        // Set per forwarded call only (`forward_escape`), never stored between calls.
+        dma: ptr::null_mut(),
         rpc,
         clock_boost,
     };
+    slot.active = true;
+    true
 }
 
 /// Executes the Turing–Blackwell GSP-RM firmware loader and boot handshake pipeline:
@@ -3429,6 +3520,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     match outcome_res {
         Ok(outcome) if level >= 9 => {
             let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+            let _publish = SessionPublishGuard::acquire();
             let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
             if let Err(e) = pool.install(
                 gpu_id,
