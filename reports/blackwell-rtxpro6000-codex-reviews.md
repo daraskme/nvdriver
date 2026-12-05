@@ -368,5 +368,42 @@ Raw: `codex-review-r595-round47.md`. Verdict: M9 closed, M5 open.
 |---|---|---|
 | M9 | Install result and stage-4 ordering | **closed**: `install_r595_session` returns whether it published; stage 4 only after publication; a failed publication parks and the open fails with -EBUSY |
 | M5 (call) | Stored DMA pointer | **fixed within a forwarded call**: the link's DMA pointer is derived from the locked session per call and cleared on every exit; nothing stores it between calls |
-| M5 (teardown) | GV100 deactivate calls teardown without the forwarding lock, and its wildcard lookup (GPU ID 0) can select an R595 session | **open**: teardown must use exact GPU identity (including 0) under the forwarding lock; keep the sole-session lookup for forwarding only |
+| M5 (teardown) | GV100 deactivate calls teardown without the forwarding lock, and its wildcard lookup (GPU ID 0) can select an R595 session | **fixed 2026-12-05**: `teardown_gsp_rm` takes `nv_rs_rmapi_lock` and looks up the exact GPU id (`exact_mut`, 0 included). `teardown_gsp_rm_locked` / `teardown_all_gsp_sessions` are `unsafe` and assert that the lock is held (lockdep plus `WARN_ON_ONCE`). The wildcard `by_gpu_mut` is used only by forwarding. Not yet re-reviewed by Codex |
 | J5 interim | `forward_escape(0, ..)` picked an arbitrary GPU | **guarded**: wildcard routing only with exactly one active session (single-GPU R580 unchanged); real per-object GPU routing still open |
+
+## Round 49: M5 teardown, and the daraskDSH engine (2026-12-05)
+
+Raw output: `codex-review-r595-round49.md`. Codex's verdict: M5 is still open on two paths, both fixed here.
+
+### Driver findings
+
+| # | Finding | Triage |
+|---|---|---|
+| 1 | The shutdown close (`nv_rs_rmapi_node_exit`, also reached from init unwind) ran `teardown_all_gsp_sessions` without `nv_rs_rmapi_lock`, which trips the new assertion | **fixed**: the C side takes the mutex around the `U64_MAX` close |
+| 2 | First-open checked for a session with unlocked, wildcard `has_active_session` | **fixed**: exact `has_session_for` under a short `SessionPublishGuard`, released before parking |
+| 3 | GV100 deactivate mutates `LIVE_ENGINES` and node facts after the forwarding lock is released | **open** (pre-existing GV100, tracked with M8) |
+| 4 | `freed > 0` heuristic leaves a parked worker with no session | **open** (= M2 / J4 lifecycle) |
+
+**M5 status:** the teardown and first-open parts are done. The lifecycle parts are still open (M2 / M3 / M4 / M6–M8). Level 9 stays gated.
+
+### Engine findings (`daraskDSH/plugins/deepseek-gen`, not this repo)
+
+| # | Finding | Status |
+|---|---|---|
+| 5 | Two-evaluation samplers counted the step twice | **fixed**: steps are mapped from sigma |
+| 6 | A cache hit could reuse a tail computed under a different attention mode | **fixed** |
+| 7 | H3 dropped CFG and the negative prompt | **fixed** |
+| 8 | JSON booleans were treated as unset | **fixed** |
+| 9 | A fourth user LoRA was silently dropped | **fixed** |
+| 10 | The gateway's readiness check was not per engine | **fixed** |
+| 12 | Adapter tensors were checked by size, not logical shape | **fixed** |
+| 11 | The cache's threshold arithmetic differs slightly from V4 | Kept as is. Note: V4 bypasses keyframe and reference layouts, while ours caches them as well. |
+
+Verified on the GPU at 640×384×39:
+
+| Engine | Sampling | Block cache |
+|---|---|---|
+| Full, 50 steps | 4.5 s | 18 full / 32 reused |
+| Full, 50 steps, cache off | 11.7 s | — |
+| Full, 50 steps, CFG 3 | 9.6 s | — |
+| pi, 2 steps | 0.5 s | — |

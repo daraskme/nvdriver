@@ -813,9 +813,9 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) {
     }
     let gpu_id = nv_rs_pci_gpu_id(pci);
     if gpu_id != u32::MAX {
-        if crate::gsp_bringup::has_active_session(gpu_id) {
-            crate::gsp_bringup::teardown_gsp_rm(gpu_id);
-        }
+        // Exact GPU, under the forwarding lock (Codex round 47, M5): a GV100 deactivate must
+        // never reach another GPU's R595 session through the "only live GPU" wildcard.
+        crate::gsp_bringup::teardown_gsp_rm(gpu_id);
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
         let node_ptr = RMAPI_NODE_PTR;
         if !node_ptr.is_null() {
@@ -1835,8 +1835,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
     let freed = (&mut *node).gpu_release_with(&mut KernelOs, minor) as i32;
     #[cfg(not(nv_rs_edu_guest))]
     if let Some(gpu_id) = (&*node).gpus.gpu_id_of_minor(minor) {
-        if freed > 0 && crate::gsp_bringup::has_active_session(gpu_id) {
-            crate::gsp_bringup::teardown_gsp_rm(gpu_id);
+        // The C caller holds nv_rs_rmapi_lock; exact GPU id (Codex round 47, M5).
+        if freed > 0 && crate::gsp_bringup::has_session_for(gpu_id) {
+            crate::gsp_bringup::teardown_gsp_rm_locked(gpu_id);
         }
     }
     freed

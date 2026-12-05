@@ -1,0 +1,6 @@
+{"mode":"buf","cold":1,"thr":1,"piece_mib":256,"gb":8.59,"cuinit_ms":20.8,"ctx_ms":229.6,"vram_alloc_ms":0.16,"pin_ms_sum":116.2,"load_s":4.529,"gbps":1.90,"total_s":4.779}
+{"mode":"buf","cold":1,"thr":8,"piece_mib":16,"gb":8.59,"cuinit_ms":9.9,"ctx_ms":177.3,"vram_alloc_ms":0.14,"pin_ms_sum":256.1,"load_s":2.776,"gbps":3.09,"total_s":2.963}
+{"mode":"direct","cold":1,"thr":4,"piece_mib":32,"gb":8.59,"cuinit_ms":10.6,"ctx_ms":176.5,"vram_alloc_ms":0.16,"pin_ms_sum":94.9,"load_s":2.551,"gbps":3.37,"total_s":2.738}
+{"mode":"direct","cold":1,"thr":8,"piece_mib":16,"gb":8.59,"cuinit_ms":10.8,"ctx_ms":184.2,"vram_alloc_ms":0.19,"pin_ms_sum":105.0,"load_s":2.532,"gbps":3.39,"total_s":2.727}
+{"mode":"direct","cold":1,"thr":8,"piece_mib":64,"gb":8.59,"cuinit_ms":10.7,"ctx_ms":181.4,"vram_alloc_ms":0.19,"pin_ms_sum":905.1,"load_s":2.643,"gbps":3.25,"total_s":2.835}
+{"mode":"buf","cold":1,"thr":1,"piece_mib":256,"gb":8.59,"cuinit_ms":10.7,"ctx_ms":178.6,"vram_alloc_ms":0.19,"pin_ms_sum":120.0,"load_s":2.710,"gbps":3.17,"total_s":2.899}

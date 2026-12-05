@@ -1578,6 +1578,15 @@ impl GspSessionPool {
         }
     }
 
+    /// Teardown lookup: the session of exactly `gpu_id`; `0` is a real GPU id here, never a
+    /// wildcard (Codex round 47, M5).
+    fn exact_mut(&mut self, gpu_id: u32) -> Option<&mut LiveGspSession> {
+        self.sessions
+            .iter_mut()
+            .find(|s| s.active && s.gpu_id == gpu_id)
+    }
+
+    /// Forwarding lookup (`0` = "the only live GPU"); never used to tear a session down.
     fn by_gpu_mut(&mut self, gpu_id: u32) -> Option<&mut LiveGspSession> {
         if gpu_id == 0 {
             // "Any GPU" is only unambiguous with exactly one live session; forwarding an RM
@@ -1827,13 +1836,27 @@ pub fn any_active_session() -> bool {
     unsafe { (*ptr::addr_of!(GSP_SESSIONS)).any_active() }
 }
 
-/// Sends `UNLOADING_GUEST_DRIVER` (`0x2f`) and tears down the live GSP-RM session for `gpu_id`.
+/// Sends `UNLOADING_GUEST_DRIVER` (`0x2f`) and tears down the live GSP-RM session of exactly
+/// `gpu_id`, taking the forwarding lock (`nv_rs_rmapi_lock`) for it. Lock order: a caller may
+/// hold the RM API lock, never `nv_rs_rmapi_lock` (use [`teardown_gsp_rm_locked`] then).
 #[inline(never)]
 pub fn teardown_gsp_rm(gpu_id: u32) {
+    let _publish = SessionPublishGuard::acquire();
+    unsafe { teardown_gsp_rm_locked(gpu_id) };
+}
+
+/// As [`teardown_gsp_rm`], for a caller that already holds `nv_rs_rmapi_lock` (RM API node
+/// release, the publish guard of `run_gsp_live_session`). Forwarding reads the pool under the
+/// same lock, so no forwarded call can hold the session's DMA context while it goes, and the
+/// lookup is exact: GPU id 0 is not a wildcard for teardown (Codex round 47, M5).
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_lock` (checked with lockdep / a warning in the kernel).
+#[inline(never)]
+pub unsafe fn teardown_gsp_rm_locked(gpu_id: u32) {
+    unsafe { nv_rs_rmapi_session_assert_held() };
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
-    // Callers that may run beside ioctl forwarding take `SessionPublishGuard` first
-    // (`run_gsp_live_session`); the GV100 deactivate path keeps its existing contract.
-    if let Some(session) = pool.by_gpu_mut(gpu_id) {
+    if let Some(session) = pool.exact_mut(gpu_id) {
         session.teardown();
     }
 }
@@ -1852,7 +1875,13 @@ pub fn run_gsp_live_session(pci: *mut c_void) {
         fn nv_rs_rm_api_unlock();
     }
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-    if !has_active_session(gpu_id) {
+    // Exact GPU id, read under the forwarding lock (Codex round 49): GPU 0 must not mistake
+    // another GPU's session for its own, and the guard is released before any park.
+    let live = {
+        let _publish = SessionPublishGuard::acquire();
+        has_session_for(gpu_id)
+    };
+    if !live {
         return;
     }
     // Only the GPU's runtime worker parks (Codex round 46). A first-open on any other thread
@@ -1860,7 +1889,6 @@ pub fn run_gsp_live_session(pci: *mut c_void) {
     // itself has no owner to keep it, so it is torn down again, as before level 9 existed.
     if !unsafe { nv_rs_runtime_current_is_worker(pci) } {
         if !unsafe { nv_rs_runtime_worker_parked(pci) } {
-            let _publish = SessionPublishGuard::acquire();
             teardown_gsp_rm(gpu_id);
         }
         return;
@@ -1870,17 +1898,18 @@ pub fn run_gsp_live_session(pci: *mut c_void) {
     // and takes the lock back when stop is requested.
     unsafe { nv_rs_rm_api_lock() };
     unsafe { nv_rs_runtime_park(pci) };
-    {
-        // Lock order rm_api -> nv_rs_rmapi_lock, as everywhere else.
-        let _publish = SessionPublishGuard::acquire();
-        teardown_gsp_rm(gpu_id);
-    }
+    // Lock order rm_api -> nv_rs_rmapi_lock, as everywhere else.
+    teardown_gsp_rm(gpu_id);
     unsafe { nv_rs_rm_api_unlock() };
 }
 
 /// Tears down all live GSP-RM sessions (sending `UNLOADING_GUEST_DRIVER` on each) during shutdown.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_lock` (the shutdown close of the RM API node).
 #[inline(never)]
-pub fn teardown_all_gsp_sessions() {
+pub unsafe fn teardown_all_gsp_sessions() {
+    unsafe { nv_rs_rmapi_session_assert_held() };
     let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
     for session in pool.sessions.iter_mut() {
         if session.active {
@@ -2444,6 +2473,7 @@ extern "C" {
     fn nv_rs_pci_wait_no_pending(pci: *mut core::ffi::c_void, timeout_us: u32) -> i32;
     fn nv_rs_rmapi_session_lock();
     fn nv_rs_rmapi_session_unlock();
+    fn nv_rs_rmapi_session_assert_held();
 }
 
 /// Holds `nv_rs_rmapi_lock` (the lock RM ioctl forwarding reads the session pool under)

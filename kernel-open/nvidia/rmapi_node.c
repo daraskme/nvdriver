@@ -455,6 +455,12 @@ void nv_rs_rmapi_session_lock(void);
 void nv_rs_rmapi_session_unlock(void);
 void nv_rs_rmapi_session_lock(void) { mutex_lock(&nv_rs_rmapi_lock); }
 void nv_rs_rmapi_session_unlock(void) { mutex_unlock(&nv_rs_rmapi_lock); }
+void nv_rs_rmapi_session_assert_held(void);
+void nv_rs_rmapi_session_assert_held(void)
+{
+    lockdep_assert_held(&nv_rs_rmapi_lock);
+    WARN_ON_ONCE(!mutex_is_locked(&nv_rs_rmapi_lock));
+}
 
 void *nv_rs_rmapi_kvzalloc(size_t size)
 {
@@ -1942,7 +1948,11 @@ void nv_rs_rmapi_node_exit(void)
         alloc->users = 1;
         nv_rs_rmapi_alloc_put(alloc);
     }
+    /* The shutdown close tears every live GSP-RM session down; teardown runs under the
+     * forwarding lock like every other session withdrawal (Codex rounds 47/49, M5). */
+    mutex_lock(&nv_rs_rmapi_lock);
     nv_rs_rmapi_close(nv_rs_rmapi_state, U64_MAX);
+    mutex_unlock(&nv_rs_rmapi_lock);
     nv_rs_rmapi_trim_page_pools(0);
     kvfree(nv_rs_rmapi_state);
     nv_rs_rmapi_state = NULL;
